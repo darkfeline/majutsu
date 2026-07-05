@@ -35,6 +35,7 @@
 
 (declare-function majutsu-read-revset "majutsu-jj" (prompt &optional default completion-args))
 (declare-function majutsu-find-file "majutsu-file" (revset path))
+(declare-function majutsu-find-file-noselect "majutsu-file" (rev file &optional revert))
 (declare-function majutsu-read-files "majutsu-file" (prompt initial-input history &optional list-fn))
 (declare-function majutsu-color-words-line-info-at-point "majutsu-color-words" ())
 (declare-function majutsu-color-words-side-at-point "majutsu-color-words" (&optional pos))
@@ -70,6 +71,23 @@
           (const :tag "Refine currently selected hunk" t)))
 
 (put 'majutsu-diff-refine-hunk 'permanent-local t)
+
+(defcustom majutsu-diff-fontify-hunk nil
+  "Whether to apply syntax highlighting to diff hunks.
+
+`nil'  Never fontify hunks.
+`all'  Fontify all hunks immediately.
+`t'    Fontify each hunk once it becomes the current section and keep the
+       fontification when another section is selected.  This variant exists
+       for performance reasons.
+
+This is experimental and can be slow because fontification is synchronous."
+  :group 'majutsu
+  :type '(choice (const :tag "No syntax highlighting" nil)
+          (const :tag "Immediately highlight all hunks" all)
+          (const :tag "Highlight currently selected hunk" t)))
+
+(put 'majutsu-diff-fontify-hunk 'permanent-local t)
 
 (defcustom majutsu-diff-refine-ignore-whitespace smerge-refine-ignore-whitespace
   "Whether to ignore whitespace while refining hunks."
@@ -202,11 +220,6 @@ Return the resulting backend symbol."
   (when (eq majutsu-diff-backend 'color-words)
     (require 'majutsu-color-words))
   majutsu-diff-backend)
-
-(defun majutsu-diff--backend-uses-ansi-p (backend)
-  "Return non-nil when BACKEND should be ANSI-processed by process layer.
-Color-words keeps raw debug output for marker parsing and applies ANSI later."
-  (not (eq backend 'color-words)))
 
 (defun majutsu-diff--set-left-margin (width)
   "Set left margin WIDTH for the current buffer's windows."
@@ -630,9 +643,7 @@ Assumes point is at the start of the diff output."
                                                  (line-end-position)))
          (ranges nil)
          (about nil)
-         (combined nil)
          (from-range nil)
-         (from-ranges nil)
          (to-range nil))
     (when (string-match "^@\\{2,\\} \\(.+?\\) @\\{2,\\}\\(?: \\(.*\\)\\)?$" header)
       (setq about (match-string 2 header))
@@ -643,18 +654,15 @@ Assumes point is at the start of the diff output."
                                    (append nums (list 1))
                                  nums)))
                            (split-string (match-string 1 header))))
-      (setq combined (= (length ranges) 3))
-      (setq from-ranges (and combined (butlast ranges)))
-      (setq from-range (if combined (car from-ranges) (car ranges)))
-      (setq to-range (car (last ranges))))
+      (when (= (length ranges) 2)
+        (setq from-range (car ranges))
+        (setq to-range (cadr ranges))))
     ;; Remove original header and insert a propertized one.
     (majutsu-diff--delete-line)
     ;; Use (file . from-range) as unique hunk identity to avoid collisions.
     (magit-insert-section
         (jj-hunk (cons file from-range) nil
-                 :combined combined
                  :from-range from-range
-                 :from-ranges from-ranges
                  :to-range to-range
                  :about about)
       (magit-insert-heading
@@ -691,6 +699,73 @@ Assumes point is at the start of the diff output."
   "Return a formatted heading string for FILE using parsed LINES."
   (format "%-11s %s" (majutsu--diff-file-status lines) file))
 
+;;; Syntax highlighting
+
+(defun majutsu-diff--update-hunk-syntax (&optional section)
+  "Apply syntax highlighting overlays to hunk SECTION.
+When SECTION is nil, walk all hunk sections."
+  (if section
+      (when (and (not (oref section hidden))
+                 (not (oref section fontified))
+                 (fboundp 'diff-syntax-fontify-props)
+                 (fboundp 'diff-hunk-text)
+                 (not (eq majutsu-diff-backend 'color-words)))
+        (oset section fontified t)
+        (save-excursion
+          (goto-char (oref section content))
+          (let* ((file (magit-section-parent-value section))
+                 (revs (majutsu-diff--revisions))
+                 (old (majutsu-diff--get-hunk-syntax section (car revs) file t))
+                 (new (majutsu-diff--get-hunk-syntax
+                       section
+                       (if (majutsu-diff--visit-workspace-p) nil (cdr revs))
+                       file nil)))
+            (while (< (point) (oref section end))
+              (pcase-dolist (`(,beg ,end ,face)
+                             (pcase (char-after)
+                               (?- (pop old))
+                               (?+ (pop new))
+                               (?\s (pop old)
+                                    (pop new))))
+                (let ((ov (make-overlay (+ (point) 1 beg)
+                                        (+ (point) 1 end)
+                                        nil t)))
+                  (overlay-put ov 'evaporate t)
+                  (overlay-put ov 'face face)
+                  (overlay-put ov 'majutsu-diff-syntax t)))
+              (forward-line 1)))))
+    (cl-labels ((walk (node)
+                  (if (magit-section-match 'jj-hunk node)
+                      (majutsu-diff--update-hunk-syntax node)
+                    (dolist (child (oref node children))
+                      (walk child)))))
+      (walk magit-root-section))))
+
+(defun majutsu-diff--get-hunk-syntax (section rev file from)
+  "Return syntax fontification props for SECTION side REV FILE.
+When FROM is non-nil, fontify the old side; otherwise fontify the new side."
+  (with-demoted-errors "Error getting hunk syntax highlighting: %S"
+    (let ((args (majutsu-diff--get-hunk-text section from)))
+      (when (and args (not (listp (car (cadr args)))))
+        (require 'majutsu-file)
+        (with-current-buffer (majutsu-find-file-noselect rev file)
+          (save-excursion
+            (apply #'diff-syntax-fontify-props nil args)))))))
+
+(defun majutsu-diff--get-hunk-text (section from)
+  "Return text and line range for SECTION side.
+When FROM is non-nil, return removed/context text; otherwise return
+added/context text."
+  (let* ((range (if from (oref section from-range) (oref section to-range)))
+         (line (car range))
+         (lines (cadr range)))
+    (when range
+      (list (string-trim-right
+             (diff-hunk-text (buffer-substring-no-properties
+                              (oref section start) (oref section end))
+                             (not from) nil))
+            (list line lines)))))
+
 ;;; Refinement
 
 (defun majutsu-diff--update-hunk-refinement (&optional section allow-remove)
@@ -707,20 +782,18 @@ When SECTION is nil, walk all hunk sections."
                (majutsu-diff--color-words-refine-hunk section)
              (save-excursion
                (goto-char (oref section start))
-               ;; `diff-refine-hunk' cannot handle combined hunks.
-               (unless (looking-at "@@@")
-                 (let ((len (- (oref section end) (oref section start))))
-                   (if (and majutsu-diff-refine-max-chars
-                            (> len majutsu-diff-refine-max-chars))
-                       (progn
-                         (oset section refined nil)
-                         (remove-overlays (oref section start)
-                                          (oref section end)
-                                          'diff-mode 'fine))
-                     (let ((smerge-refine-ignore-whitespace
-                            majutsu-diff-refine-ignore-whitespace)
-                           (write-region-inhibit-fsync t))
-                       (diff-refine-hunk))))))))
+               (let ((len (- (oref section end) (oref section start))))
+                 (if (and majutsu-diff-refine-max-chars
+                          (> len majutsu-diff-refine-max-chars))
+                     (progn
+                       (oset section refined nil)
+                       (remove-overlays (oref section start)
+                                        (oref section end)
+                                        'diff-mode 'fine))
+                   (let ((smerge-refine-ignore-whitespace
+                          majutsu-diff-refine-ignore-whitespace)
+                         (write-region-inhibit-fsync t))
+                     (diff-refine-hunk)))))))
           ((and (guard allow-remove)
                 (or `(nil t ,_) '(t t nil)))
            (oset section refined nil)
@@ -963,6 +1036,8 @@ side, non-underlined colored = shared context within a change."
   ;; For both backends, delegate to the unified refinement handler.
   ;; Color-words uses `majutsu-diff--color-words-refine-hunk' internally;
   ;; the git backend uses `diff-refine-hunk'.
+  (when (eq majutsu-diff-fontify-hunk t)
+    (majutsu-diff--update-hunk-syntax section))
   (when (eq majutsu-diff-refine-hunk t)
     (majutsu-diff--update-hunk-refinement section)))
 
@@ -1308,10 +1383,21 @@ With prefix STYLE, cycle between `all' and `t'."
                 (not majutsu-diff-refine-hunk)))
   (majutsu-diff--update-hunk-refinement))
 
+(defun majutsu-diff-toggle-fontify-hunk (&optional style)
+  "Toggle syntax highlighting within hunks.
+With prefix STYLE, cycle between `all' and `t'."
+  (interactive "P")
+  (setq-local majutsu-diff-fontify-hunk
+              (if style
+                  (if (eq majutsu-diff-fontify-hunk 'all) t 'all)
+                (not majutsu-diff-fontify-hunk)))
+  (majutsu-diff--update-hunk-syntax))
+
 (defvar-keymap majutsu-diff-mode-map
   :doc "Keymap for `majutsu-diff-mode'."
   :parent majutsu-mode-map
   "t" #'majutsu-diff-toggle-refine-hunk
+  "T" #'majutsu-diff-toggle-fontify-hunk
   "+" #'majutsu-diff-more-context
   "-" #'majutsu-diff-less-context
   "0" #'majutsu-diff-default-context
@@ -1341,8 +1427,12 @@ With prefix STYLE, cycle between `all' and `t'."
             (cons (if (eq backend 'color-words) "--color=debug" "--color=never")
                   (seq-remove (lambda (arg) (string-prefix-p "--color" arg))
                               majutsu-jj-global-arguments)))
-           (majutsu-process-apply-ansi-colors
-            (majutsu-diff--backend-uses-ansi-p backend)))
+           ;; Diff buffers are used as patch source by interactive commands.
+           ;; For the regular git backend we force `--color=never', so applying
+           ;; `ansi-color' here is unnecessary and corrupts file contents that
+           ;; contain literal ANSI escape sequences.  Color-words handles its
+           ;; own ANSI/debug output in its washer.
+           (majutsu-process-apply-ansi-colors nil))
       (if (eq backend 'color-words)
           (progn
             ;; No diff-mode keywords — ANSI faces via `font-lock-face'
@@ -1356,6 +1446,8 @@ With prefix STYLE, cycle between `all' and `t'."
         (majutsu-diff--set-left-margin 0))
       (magit-insert-section (diffbuf)
         (magit-run-section-hook 'majutsu-diff-sections-hook))
+      (when (eq majutsu-diff-fontify-hunk 'all)
+        (majutsu-diff--update-hunk-syntax))
       (when (eq majutsu-diff-refine-hunk 'all)
         (majutsu-diff--update-hunk-refinement)))))
 
@@ -1436,8 +1528,7 @@ REVSET is passed to jj diff using `--revisions='."
     ("d" "Execute" majutsu-diff-dwim)
     ("s" "Save as default" majutsu-diff-save-arguments :transient t)
     ("W" "Save as repo default" majutsu-transient-save-repository-defaults :transient t)
-    ("g" "Refresh" majutsu-refresh :transient t)
-    ("q" "Quit" transient-quit-one)]]
+    ("g" "Refresh" majutsu-refresh :transient t)]]
   (interactive)
   (transient-setup
    'majutsu-diff nil nil

@@ -18,11 +18,11 @@
 
 (require 'majutsu)
 
+(declare-function majutsu-diff--revision-metadata "majutsu-diff" ())
+(defvar majutsu-buffer-diff-range)
+
 (defclass majutsu-restore-option (majutsu-selection-option)
   ())
-
-(defclass majutsu-restore--toggle-option (majutsu-selection-toggle-option)
-  ((if-not :initform #'majutsu-interactive-selection-available-p)))
 
 ;;; Abandon
 
@@ -45,13 +45,84 @@
 ;;; Restore
 
 (defun majutsu-restore--default-args ()
-  "Return default args from diff buffer context."
-  (with-current-buffer (majutsu-interactive--selection-buffer)
-    (when (derived-mode-p 'majutsu-diff-mode)
-      (mapcar (##if (string-prefix-p "--revisions=" %)
-                    (concat "--changes-in=" (substring % 12))
-                    %)
+  "Return default args from diff buffer context.
+Diff =--revisions= / =-r= become Restore =--changes-in=; other range args
+are passed through unchanged."
+  (when (derived-mode-p 'majutsu-diff-mode)
+    (if (and (equal (car majutsu-buffer-diff-range) "-r")
+             (cadr majutsu-buffer-diff-range))
+        (list (concat "--changes-in=" (cadr majutsu-buffer-diff-range)))
+      (mapcar (lambda (arg)
+                (if-let* ((rev (transient-arg-value "--revisions=" (list arg))))
+                    (concat "--changes-in=" rev)
+                  arg))
               majutsu-buffer-diff-range))))
+
+(defun majutsu-restore--selector (args)
+  "Return Restore selector canonicalized from ARGS.
+The selector is either (:changes-in REV) or (:from FROM :to TO).
+Missing --from/--to default to @, matching jj restore/diff."
+  (let ((changes-in (transient-arg-value "--changes-in=" args))
+        (from (transient-arg-value "--from=" args))
+        (to (transient-arg-value "--to=" args)))
+    (cond
+     (changes-in (list :changes-in changes-in))
+     ((or from to) (list :from (or from "@") :to (or to "@")))
+     (t (list :changes-in "@")))))
+
+(defun majutsu-restore--patch-selector (&optional buffer)
+  "Return Restore selector for BUFFER, or nil when patch restore is unsafe.
+Only single-revision diffs (with structured metadata) and explicit
+--from/--to ranges can drive patch selection."
+  (with-current-buffer (or buffer (current-buffer))
+    (when (derived-mode-p 'majutsu-diff-mode)
+      (let* ((range majutsu-buffer-diff-range)
+             (from (transient-arg-value "--from=" range))
+             (to (transient-arg-value "--to=" range))
+             (revisions
+              (append
+               (seq-keep (lambda (arg)
+                           (transient-arg-value "--revisions=" (list arg)))
+                         range)
+               (and (equal (car range) "-r") (cadr range)
+                    (list (cadr range))))))
+        (cond
+         ((or from to)
+          (majutsu-restore--selector (majutsu-restore--default-args)))
+         ((null range)
+          (list :changes-in "@"))
+         ((and (= (length revisions) 1)
+               (majutsu-diff--revision-metadata))
+          (list :changes-in (car revisions))))))))
+
+(defun majutsu-restore--check-patch-selector (args selector)
+  "Signal unless ARGS match the displayed diff SELECTOR."
+  (unless selector
+    (user-error
+     "Patch selection for restore requires a single-revision or explicit-range diff"))
+  (unless (equal selector (majutsu-restore--selector args))
+    (user-error
+     "Patch selection for restore requires the displayed diff selector")))
+
+(defun majutsu-restore-interactive-selection-available-p ()
+  "Return non-nil when the current diff can safely drive patch Restore."
+  (and (majutsu-interactive-selection-available-p)
+       (majutsu-restore--patch-selector)))
+
+(defun majutsu-restore--remove-interactive-tool-args (args)
+  "Return ARGS without native interactive-editor or tool arguments."
+  (let (out)
+    (while args
+      (let ((arg (pop args)))
+        (cond
+         ((member arg '("-i" "--interactive")))
+         ((member arg '("-t" "--tool"))
+          (when args (pop args)))
+         ((and (stringp arg)
+               (or (string-prefix-p "--tool=" arg)
+                   (string-prefix-p "-t=" arg))))
+         (t (push arg out)))))
+    (nreverse out)))
 
 ;;;###autoload
 (defun majutsu-restore-dwim ()
@@ -65,23 +136,30 @@ In diff buffer on a file section, restore only that file."
       (when (yes-or-no-p "Discard all working copy changes? ")
         (majutsu-run-jj "restore")))))
 
-(defun majutsu-restore-execute (args)
+;;;###autoload(autoload 'majutsu-restore-execute "majutsu-restore" nil t)
+(transient-define-suffix majutsu-restore-execute (args)
   "Execute jj restore with ARGS from the transient."
+  :description "Execute restore"
+  :class 'majutsu-transient-default-action-suffix
   (interactive (list (transient-args 'majutsu-restore)))
-  (let* ((selection-buf (majutsu-interactive--selection-buffer))
-         (patch (majutsu-interactive-build-patch-if-selected selection-buf t t))
-         (args (if patch
-                   (seq-remove (lambda (arg)
-                                 (or (string= arg "--interactive")
-                                     (string-prefix-p "--tool=" arg)))
-                               args)
-                 args)))
-    (if patch
+  (pcase-let* ((`(,args ,filesets) (majutsu-filesets-split-transient-value args))
+               ;; jj presents destination on the left and restore source on
+               ;; the right.  The complement plan keeps that source tree and
+               ;; replays only unselected changes forward from the left.
+               (plan (majutsu-interactive-build-replay-plan-if-selected
+                      nil 'complement))
+               (selector (and plan (majutsu-restore--patch-selector)))
+               (args (if plan
+                         (majutsu-restore--remove-interactive-tool-args args)
+                       args)))
+    (if plan
         (progn
-          (majutsu-interactive-run-with-patch "restore" args patch)
-          (with-current-buffer selection-buf
-            (majutsu-interactive-clear)))
-      (let ((exit (apply #'majutsu-run-jj "restore" args)))
+          (majutsu-restore--check-patch-selector args selector)
+          (majutsu-interactive-run-replay-plan "restore" args filesets plan)
+          (majutsu-interactive-clear))
+      (let ((exit (apply #'majutsu-run-jj
+                         "restore"
+                         (majutsu-jj-append-filesets args filesets))))
         (when (zerop exit)
           (message "Restored successfully"))))))
 
@@ -92,7 +170,9 @@ In diff buffer on a file section, restore only that file."
   :class 'majutsu-restore-option
   :selection-label "[FROM]"
   :selection-face '(:background "dark orange" :foreground "black")
-  :key "-f"
+  :selection-toggle-key "f"
+  :selection-toggle-if-not #'majutsu-interactive-selection-available-p
+  :shortarg "-f"
   :argument "--from="
   :reader #'majutsu-transient-read-revset)
 
@@ -101,7 +181,9 @@ In diff buffer on a file section, restore only that file."
   :class 'majutsu-restore-option
   :selection-label "[TO]"
   :selection-face '(:background "dark cyan" :foreground "white")
-  :key "-t"
+  :selection-toggle-key "t"
+  :selection-toggle-if-not #'majutsu-interactive-selection-available-p
+  :shortarg "-t"
   :argument "--to="
   :reader #'majutsu-transient-read-revset)
 
@@ -110,27 +192,11 @@ In diff buffer on a file section, restore only that file."
   :class 'majutsu-restore-option
   :selection-label "[CHANGES-IN]"
   :selection-face '(:background "dark magenta" :foreground "white")
-  :key "-c"
+  :selection-toggle-key "c"
+  :selection-toggle-if-not #'majutsu-interactive-selection-available-p
+  :shortarg "-c"
   :argument "--changes-in="
   :reader #'majutsu-transient-read-revset)
-
-(transient-define-argument majutsu-restore:from ()
-  :description "From (toggle at point)"
-  :class 'majutsu-restore--toggle-option
-  :key "f"
-  :argument "--from=")
-
-(transient-define-argument majutsu-restore:to ()
-  :description "To (toggle at point)"
-  :class 'majutsu-restore--toggle-option
-  :key "t"
-  :argument "--to=")
-
-(transient-define-argument majutsu-restore:changes-in ()
-  :description "Changes-in (toggle at point)"
-  :class 'majutsu-restore--toggle-option
-  :key "c"
-  :argument "--changes-in=")
 
 (transient-define-argument majutsu-restore:-- ()
   :description "Limit to files"
@@ -147,20 +213,18 @@ In diff buffer on a file section, restore only that file."
 (transient-define-prefix majutsu-restore ()
   "Transient for jj restore operations."
   :man-page "jj-restore"
+  :description "JJ Restore"
+  :class 'majutsu-jj-transient-prefix
+  :jj-command "restore"
   :incompatible '(("--from=" "--changes-in=")
                   ("--to=" "--changes-in="))
   :transient-non-suffix t
-  [
-   :description "JJ Restore"
-   ["Selection"
+  [["Selection"
     (majutsu-restore:--from)
     (majutsu-restore:--to)
     (majutsu-restore:--changes-in)
-    (majutsu-restore:from)
-    (majutsu-restore:to)
-    (majutsu-restore:changes-in)
     ("x" "Clear selections" majutsu-selection-clear :transient t)]
-   ["Patch Selection" :if majutsu-interactive-selection-available-p
+   ["Patch Selection" :if majutsu-restore-interactive-selection-available-p
     (majutsu-interactive:select-hunk)
     (majutsu-interactive:select-file)
     (majutsu-interactive:select-region)
@@ -172,7 +236,7 @@ In diff buffer on a file section, restore only that file."
     ("-d" "Restore descendants" "--restore-descendants")
     (majutsu-transient-arg-ignore-immutable)]
    ["Actions"
-    ("r" "Restore" majutsu-restore-execute)]]
+    ("r" "Execute restore" majutsu-restore-execute)]]
   (interactive)
   (let* ((file (majutsu-file-at-point))
          (files (cond
@@ -180,9 +244,7 @@ In diff buffer on a file section, restore only that file."
                  ((and (derived-mode-p 'majutsu-diff-mode) majutsu-buffer-diff-filesets)
                   majutsu-buffer-diff-filesets)))
          (default-args (majutsu-restore--default-args))
-         (value (if files
-                    (append default-args (list (cons "--" files)))
-                  default-args)))
+         (value (majutsu-filesets-build-transient-value default-args files)))
     (transient-setup
      'majutsu-restore nil nil
      :scope (majutsu-selection-session-begin)

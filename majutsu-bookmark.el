@@ -19,7 +19,10 @@
 (require 'majutsu)
 (require 'majutsu-ref)
 (require 'majutsu-remote)
+(require 'majutsu-row)
+(require 'majutsu-template)
 
+(require 'cl-lib)
 (require 'seq)
 (require 'subr-x)
 
@@ -31,7 +34,8 @@
 
 (defvar-keymap majutsu-bookmark-section-map
   :doc "Keymap for `jj-bookmark' sections."
-  "<remap> <majutsu-visit-thing>" #'majutsu-edit-changeset)
+  "<remap> <majutsu-visit-thing>" #'majutsu-edit-changeset
+  "<remap> <majutsu-delete-thing>" #'majutsu-bookmark-delete)
 
 ;;; majutsu-bookmark
 (defun majutsu--extract-bookmark-names (text)
@@ -193,8 +197,16 @@ bookmark(s) at point."
 ;;;###autoload
 (defun majutsu-bookmark-delete (names)
   "Delete bookmarks or bookmark patterns NAMES and propagate on next push."
-  (interactive (list (majutsu-read-bookmark-patterns
-                      "Delete bookmark(s)/pattern(s) (propagates on push)")))
+  (interactive
+   (let ((names (majutsu-read-bookmark-patterns
+                 "Delete bookmark(s)/pattern(s) (propagates on push)")))
+     (when names
+       (unless (majutsu-confirm
+                'bookmark-delete
+                (format "Delete bookmark(s) %s and propagate on next push? "
+                        (string-join names ", ")))
+         (user-error "Delete canceled")))
+     (list names)))
   (if (null names)
       (message "No bookmark name/pattern provided")
     (when (zerop (majutsu-run-jj "bookmark" "delete" names))
@@ -239,6 +251,256 @@ bookmark(s) at point."
 (defvar-local majutsu-bookmark--list-all nil
   "Non-nil when the bookmark list includes remote bookmarks.")
 
+(defvar majutsu-bookmark--compiled-template-cache nil
+  "Cached compiled `jj bookmark list' row metadata.")
+
+(defun majutsu-bookmark--invalidate-list-template (&rest _)
+  "Invalidate the cached bookmark-list template."
+  (setq majutsu-bookmark--compiled-template-cache nil))
+
+(defmacro majutsu-bookmark-define-template (name template doc)
+  "Define a bookmark-list template variable NAME with TEMPLATE and DOC."
+  (declare (indent 1) (debug t) (doc-string 3))
+  (let ((var-name (intern (format "majutsu-bookmark-list-template-%s" name))))
+    `(progn
+       (defcustom ,var-name ,template
+         ,doc
+         :type 'sexp
+         :group 'majutsu
+         :set (lambda (symbol value)
+                (set-default symbol value)
+                (setq majutsu-bookmark--compiled-template-cache nil)))
+       (when (fboundp 'add-variable-watcher)
+         (add-variable-watcher ',var-name
+                               #'majutsu-bookmark--invalidate-list-template)))))
+
+(majutsu-bookmark-define-template commit-summary
+  [:method [:self] :format_commit_summary_with_refs ""]
+  "Template used for bookmark-list commit summaries.")
+
+(majutsu-bookmark-define-template heading
+  [:if [:remote]
+      [:if [:tracked]
+          ["  " [:separate " "
+                           [:majutsu-bookmark-list-name]
+                           [:if [:present] [:majutsu-bookmark-list-tracking]]
+                           [:if [:present]
+                               [:majutsu-bookmark-list-target-summary]
+                             "(not created yet)"]]]
+        [:separate " " [:majutsu-bookmark-list-name] [:majutsu-bookmark-list-target-summary]]]
+    [:separate " "
+               [:majutsu-bookmark-list-name]
+               [:if [:present]
+                   [:majutsu-bookmark-list-target-summary]
+                 "(deleted)"]]]
+  "Template used for bookmark-list headings.")
+
+(majutsu-template-defkeyword majutsu-bookmark-list-commit-summary Commit
+  (:returns Template :doc "User-customizable commit summary for bookmark list entries.")
+  majutsu-bookmark-list-template-commit-summary)
+
+(majutsu-template-defkeyword majutsu-bookmark-list-name CommitRef
+  (:returns Template :doc "Default bookmark-list ref name.")
+  [:label "bookmark"
+          [:if [:remote]
+              [:if [:tracked]
+                  ["@" [:remote]]
+                [[:name] "@" [:remote]]]
+            [:name]]])
+
+(majutsu-template-defmethod majutsu-bookmark-list-distance-part SizeHint
+  ((prefix Template))
+  (:returns Template :doc "One compact tracked-distance fragment.")
+  `[:if [:not [:zero]]
+       [,prefix
+        [:if [:exact] [:exact] [[:lower] "+"]]]])
+
+(majutsu-template-defkeyword majutsu-bookmark-list-tracking CommitRef
+  (:returns Template :doc "Compact tracked-remote distance summary.")
+  [:if [:tracking_present]
+      [:surround "(" ")"
+                 [:separate "/"
+                            [:method [:tracking_ahead_count]
+                             :majutsu-bookmark-list-distance-part "+"]
+                            [:method [:tracking_behind_count]
+                             :majutsu-bookmark-list-distance-part "-"]]]])
+
+(majutsu-template-defkeyword majutsu-bookmark-list-target-summary CommitRef
+  (:returns Template :doc "Default bookmark-list target summary.")
+  [:if [:conflict]
+      [:label "conflict" "(conflicted):"]
+    [:method [:normal_target] :majutsu-bookmark-list-commit-summary]])
+
+(defun majutsu-bookmark--row-empty-to-nil (value &optional _ctx)
+  "Return nil for empty bookmark row VALUE."
+  (and (stringp value)
+       (not (string-empty-p value))
+       value))
+
+(defun majutsu-bookmark--row-bool (value &optional _ctx)
+  "Decode bookmark row boolean VALUE."
+  (and (stringp value)
+       (member value '("t" "true" "1"))
+       t))
+
+(defun majutsu-bookmark--row-lines (value &optional _ctx)
+  "Decode newline-separated bookmark row VALUE into plain strings."
+  (when (and (stringp value) (not (string-empty-p value)))
+    (mapcar #'substring-no-properties (split-string value "\n" t))))
+
+(defcustom majutsu-bookmark-list-columns
+  '((:field heading :module heading
+     :template majutsu-bookmark-list-template-heading :face t)
+    (:field conflict-details :module body
+     :template
+     [:if [:conflict]
+         [:separate "\x1f"
+                    [:method [:removed_targets]
+                     :map [:lambda (target)
+                                   [:concat "  - " [:majutsu-bookmark-list-commit-summary]]]
+                     :join "\x1f"]
+                    [:method [:added_targets]
+                     :map [:lambda (target)
+                                   [:concat "  + " [:majutsu-bookmark-list-commit-summary]]]
+                     :join "\x1f"]]
+       ""]
+     :face t)
+    (:field name :module metadata :template [:name] :face nil)
+    (:field remote :module metadata :template [:remote] :face nil
+     :post majutsu-bookmark--row-empty-to-nil)
+    (:field tracked :module metadata
+     :template [:if [:tracked] "t" ""] :face nil
+     :post majutsu-bookmark--row-bool)
+    (:field removed-target-ids :module metadata
+     :template [:method [:removed_targets]
+                :map [:lambda (target) [:commit_id]]
+                :join "\x1f"]
+     :face nil :post majutsu-bookmark--row-lines)
+    (:field added-target-ids :module metadata
+     :template [:method [:added_targets]
+                :map [:lambda (target) [:commit_id]]
+                :join "\x1f"]
+     :face nil :post majutsu-bookmark--row-lines))
+  "Flat row columns emitted by `jj bookmark list'."
+  :type 'sexp
+  :group 'majutsu
+  :set (lambda (symbol value)
+         (set-default symbol value)
+         (setq majutsu-bookmark--compiled-template-cache nil)))
+
+(when (fboundp 'add-variable-watcher)
+  (add-variable-watcher 'majutsu-bookmark-list-columns
+                        #'majutsu-bookmark--invalidate-list-template))
+
+(defun majutsu-bookmark--row-ref-section-value (entry)
+  "Return section value for bookmark ref ENTRY."
+  (let ((name (majutsu-row-column entry 'name))
+        (remote (majutsu-row-column entry 'remote)))
+    (if remote
+        (concat name "@" remote)
+      name)))
+
+(defun majutsu-bookmark--target-heading (heading)
+  "Return conflict target HEADING without bookmark row identity properties."
+  (setq heading (copy-sequence heading))
+  (remove-list-of-text-properties
+   0 (length heading) majutsu-row--ui-properties heading)
+  heading)
+
+(defun majutsu-bookmark--row-profile ()
+  "Return row profile for `majutsu-bookmark-list'."
+  (majutsu-row-make-profile
+   :name 'bookmark-list
+   :self-type 'CommitRef
+   :columns-var 'majutsu-bookmark-list-columns
+   :entry-id-function #'majutsu-bookmark--row-ref-section-value
+   :section-class 'jj-bookmark
+   :section-value-function #'majutsu-bookmark--row-ref-section-value
+   :section-hide t
+   :show-child-count nil))
+
+(defun majutsu-bookmark--compile-list-columns ()
+  "Compile bookmark-list columns into row metadata."
+  (majutsu-row-compile (majutsu-bookmark--row-profile)))
+
+(defun majutsu-bookmark--ensure-list-template ()
+  "Return cached row metadata for `jj bookmark list'."
+  (or majutsu-bookmark--compiled-template-cache
+      (setq majutsu-bookmark--compiled-template-cache
+            (majutsu-bookmark--compile-list-columns))))
+
+(defun majutsu-bookmark--list-template ()
+  "Return cached row template used by `jj bookmark list'."
+  (plist-get (majutsu-bookmark--ensure-list-template) :template))
+
+(defun majutsu-bookmark--tracked-child-p (local entry)
+  "Return non-nil when ENTRY is a tracked child of LOCAL."
+  (and local
+       (null (majutsu-row-column local 'remote))
+       (majutsu-row-column entry 'remote)
+       (majutsu-row-column entry 'tracked)
+       (equal (majutsu-row-column local 'name)
+              (majutsu-row-column entry 'name))))
+
+(defun majutsu-bookmark--group-list-entries (entries)
+  "Group flat bookmark ENTRIES into roots with tracked remotes."
+  (let (groups current)
+    (dolist (entry entries)
+      (if (and current
+               (majutsu-bookmark--tracked-child-p
+                (plist-get current :root) entry))
+          (let ((root (plist-get current :root)))
+            (plist-put entry :parent root)
+            (setf (plist-get current :tracked-remotes)
+                  (append (plist-get current :tracked-remotes) (list entry))))
+        (plist-put entry :parent nil)
+        (setq current (list :root entry :tracked-remotes nil))
+        (push current groups)))
+    (nreverse groups)))
+
+(defun majutsu-bookmark--conflict-targets (entry compiled)
+  "Return conflict target rows for ENTRY, or `:invalid'.
+Each target row is a cons of its full commit id and rendered heading.
+Return nil when ENTRY has no conflict target data."
+  (let* ((body (majutsu-row-render-body entry compiled t))
+         (removed (majutsu-row-column entry 'removed-target-ids))
+         (added (majutsu-row-column entry 'added-target-ids))
+         (ids (append removed added))
+         (lines (and body
+                     (not (string-empty-p body))
+                     (majutsu-row-split-by-separator body "\n"))))
+    (cond
+     ((and (null ids) (null lines)) nil)
+     ((and (= (length ids) (length lines))
+           (cl-loop for line in lines
+                    for index from 0
+                    for marker = (if (< index (length removed))
+                                     "  - "
+                                   "  + ")
+                    always (string-prefix-p
+                            marker (substring-no-properties line))))
+      (cl-mapcar #'cons ids lines))
+     (t :invalid))))
+
+(defun majutsu-bookmark--insert-conflict-target (target)
+  "Insert one bookmark conflict TARGET as a commit section."
+  (magit-insert-section (jj-commit (car target) t)
+    (magit-insert-heading
+      (majutsu-bookmark--target-heading (cdr target)))))
+
+(defun majutsu-bookmark--insert-list-entry
+    (entry compiled &optional tracked-remotes)
+  "Insert bookmark ENTRY and TRACKED-REMOTES using COMPILED."
+  (let* ((targets (majutsu-bookmark--conflict-targets entry compiled))
+         (valid-targets (and (not (eq targets :invalid)) targets))
+         (body-inserter
+          (and (or valid-targets tracked-remotes)
+               (lambda ()
+                 (mapc #'majutsu-bookmark--insert-conflict-target valid-targets)
+                 (dolist (remote tracked-remotes)
+                   (majutsu-bookmark--insert-list-entry remote compiled))))))
+    (majutsu-row-insert-entry entry compiled body-inserter valid-targets)))
+
 ;;;###autoload
 (defun majutsu-bookmark-list (&optional all)
   "List bookmarks in a dedicated buffer.
@@ -248,32 +510,23 @@ With prefix ALL, include remote bookmarks."
     :buffer "*Majutsu Bookmarks*"
     (majutsu-bookmark--list-all (and all t))))
 
-(defun majutsu-bookmark--line-name (line)
-  "Return the bookmark name parsed from LINE."
-  (let* ((raw (string-trim (substring-no-properties line)))
-         (token (car (split-string raw "[ \t]+" t))))
-    (when token
-      (string-remove-suffix ":" token))))
-
 (defun majutsu-bookmark--wash-list (_args)
-  "Wash `jj bookmark list' output into bookmark sections."
-  (let ((count 0))
-    (magit-wash-sequence
-     (lambda ()
-       (let* ((line (buffer-substring (line-beginning-position)
-                                      (line-end-position)))
-              (trimmed (string-trim (substring-no-properties line)))
-              (name (and (not (string-empty-p trimmed))
-                         (majutsu-bookmark--line-name line))))
-         (delete-region (line-beginning-position)
-                        (min (point-max) (1+ (line-end-position))))
-         (when name
-           (setq count (1+ count))
-           (magit-insert-section (jj-bookmark name t)
-             (magit-insert-heading line)))
-         t)))
-    (if (zerop count)
+  "Wash structured `jj bookmark list' row output into bookmark sections."
+  (let* ((compiled (majutsu-bookmark--ensure-list-template))
+         (parsed (majutsu-row-read-buffer compiled))
+         (entries (plist-get parsed :entries))
+         (groups (majutsu-bookmark--group-list-entries entries))
+         (inhibit-read-only t))
+    (majutsu-row-report-diagnostics (plist-get parsed :diagnostics))
+    (delete-region (point-min) (point-max))
+    (if (null entries)
         (magit-cancel-section)
+      (dolist (group groups)
+        (majutsu-bookmark--insert-list-entry
+         (plist-get group :root) compiled (plist-get group :tracked-remotes)))
+      (majutsu-row-set-buffer-data
+       compiled entries (mapcar (lambda (group) (plist-get group :root))
+                                groups))
       (insert "\n"))))
 
 (defun majutsu-bookmark-list-refresh-buffer ()
@@ -282,7 +535,8 @@ With prefix ALL, include remote bookmarks."
   (magit-insert-section (bookmark-list)
     (majutsu-jj-wash #'majutsu-bookmark--wash-list nil
       (append '("bookmark" "list" "--quiet")
-              (and majutsu-bookmark--list-all '("--all-remotes"))))))
+              (and majutsu-bookmark--list-all '("--all-remotes"))
+              (list "-T" (majutsu-bookmark--list-template))))))
 
 (defvar-keymap majutsu-bookmark-list-mode-map
   :doc "Keymap for `majutsu-bookmark-list-mode'."

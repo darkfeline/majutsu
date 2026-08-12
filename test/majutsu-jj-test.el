@@ -71,6 +71,20 @@
     (should (equal (majutsu-jj-lines "log" "-r" "@")
                    '("line1" "line2")))))
 
+(ert-deftest majutsu-jj-buffer-string/forces-no-color ()
+  "majutsu-jj-buffer-string should force plain output."
+  (let ((majutsu-jj-global-arguments '("--no-pager" "--color=always"))
+        seen-args)
+    (cl-letf (((symbol-function 'majutsu--jj-insert)
+               (lambda (_return-error &rest _args)
+                 (setq seen-args majutsu-jj-global-arguments)
+                 (insert "plain\nbody")
+                 0)))
+      (should (equal (majutsu-jj-buffer-string "log" "-r" "@")
+                     "plain\nbody"))
+      (should (member "--color=never" seen-args))
+      (should-not (member "--color=always" (cdr seen-args))))))
+
 ;; Tests for majutsu-jj-items
 
 (ert-deftest majutsu-jj-items/splits-by-null-bytes ()
@@ -88,6 +102,47 @@
                (insert "item1\0\0item2\0") 0)))
     (should (equal (majutsu-jj-items "file" "list" "-z")
                    '("item1" "item2")))))
+
+(ert-deftest majutsu-jj-conflicted-files/parses-structured-records ()
+  "Conflicted files should retain exact paths and conflict side counts."
+  (let (captured)
+    (cl-letf (((symbol-function 'majutsu-jj-items)
+               (lambda (&rest args)
+                 (setq captured args)
+                 (list (concat "2" (string 31) "dir with spaces/file name.txt")
+                       (concat "3" (string 31) "other.txt")))))
+      (should (equal (majutsu-jj-conflicted-files)
+                     '((:path "dir with spaces/file name.txt" :sides 2)
+                       (:path "other.txt" :sides 3))))
+      (should (equal (seq-take captured 4)
+                     '("file" "list" "-r" "@")))
+      (should (equal (nth 4 captured) "-T"))
+      (should (equal (nth 5 captured)
+                     majutsu-jj--conflicted-files-template)))))
+
+(ert-deftest majutsu-jj-conflicted-files/appends-filesets-and-drops-malformed ()
+  "Structured conflict queries should accept filesets and ignore bad records."
+  (let (captured)
+    (cl-letf (((symbol-function 'majutsu-jj-items)
+               (lambda (&rest args)
+                 (setq captured args)
+                 (list (concat "4" (string 31) "good.txt")
+                       (concat (string 31) "missing-sides")
+                       (concat "2" (string 31))))))
+      (should (equal (majutsu-jj-conflicted-files
+                      "abc" '("file:\"a b.txt\"" "glob:src/**"))
+                     '((:path "good.txt" :sides 4))))
+      (should (equal (seq-drop captured 6)
+                     '("--" "file:\"a b.txt\"" "glob:src/**"))))))
+
+(ert-deftest majutsu-jj-conflicted-files/preserves-field-separator-in-path ()
+  "The machine-field separator should remain valid inside repository paths."
+  (let ((path (concat "dir" (string 31) "name.txt")))
+    (cl-letf (((symbol-function 'majutsu-jj-items)
+               (lambda (&rest _args)
+                 (list (concat "2" (string 31) path)))))
+      (should (equal (majutsu-jj-conflicted-files)
+                     `((:path ,path :sides 2)))))))
 
 ;; Tests for majutsu-jj-insert
 
@@ -146,6 +201,101 @@
                            "--stat")
                          0))
           (should (equal seen-columns "80")))))))
+
+(ert-deftest majutsu-jj-wash/inhibits-redisplay-while-capturing-output ()
+  "Raw washer output must not be redisplayed before it is parsed."
+  (cl-letf (((symbol-function 'majutsu-process-file)
+             (lambda (&rest _args)
+               (should inhibit-redisplay)
+               (insert "raw output\n")
+               0)))
+    (with-temp-buffer
+      (should (= 0 (majutsu-jj-wash (lambda (&rest _) (goto-char (point-max)))
+                                     nil "log")))
+      (should (equal (buffer-string) "raw output\n")))))
+
+(ert-deftest majutsu-jj-wash/discards-stderr-on-success ()
+  "Successful wash output should exclude warning stderr."
+  (cl-letf (((symbol-function 'majutsu-process-file)
+             (lambda (_program _infile destination _display &rest _args)
+               (insert "diff output\n")
+               (write-region "Warning: refused to snapshot\n" nil
+                             (cadr destination) nil 'silent)
+               0)))
+    (with-temp-buffer
+      (should (= 0 (majutsu-jj-wash (lambda (&rest _) (goto-char (point-max)))
+                       nil
+                     "diff")))
+      (should (equal (buffer-string) "diff output\n")))))
+
+(ert-deftest majutsu-jj-wash/wash-anyway-appends-stderr-after-stdout-wash ()
+  "A failed wash should parse only stdout, then append cleaned diagnostics."
+  (let (washed)
+    (cl-letf (((symbol-function 'majutsu-process-file)
+               (lambda (_program _infile destination _display &rest _args)
+                 (insert "diff output\n")
+                 (write-region "\e[31mError: partial diff\e[0m\n" nil
+                               (cadr destination) nil 'silent)
+                 1)))
+      (with-temp-buffer
+        (should (= 1 (majutsu-jj-wash
+                         (lambda (&rest _)
+                           (setq washed (buffer-string))
+                           (goto-char (point-max)))
+                         'wash-anyway
+                       "diff")))
+        (should (equal washed "diff output\n"))
+        (should (string-prefix-p washed (buffer-string)))
+        (should (string-match-p "jj .*diff failed (exit 1)"
+                                (buffer-string)))
+        (should (string-match-p "Error: partial diff" (buffer-string)))
+        (should-not (string-match-p (regexp-quote "\e[")
+                                    (buffer-string)))))))
+
+(ert-deftest majutsu-jj-wash/keeps-clean-stderr-on-failure ()
+  "Requested failure stderr should be preserved without ANSI escapes."
+  (cl-letf (((symbol-function 'majutsu-process-file)
+             (lambda (_program _infile destination _display &rest _args)
+               (write-region "\e[31mError: invalid revset\e[0m\n" nil
+                             (cadr destination) nil 'silent)
+               1)))
+    (with-temp-buffer
+      (should (= 1 (majutsu-jj-wash #'ignore t "log" "-r" "bad")))
+      (should (string-match-p "jj .* failed (exit 1)" (buffer-string)))
+      (should (string-match-p "Error: invalid revset" (buffer-string)))
+      (should-not (string-match-p (regexp-quote "\e[") (buffer-string))))))
+
+(ert-deftest majutsu-jj-wash/deletes-stderr-file-when-colorizer-signals ()
+  "The stderr temp file should be deleted if stdout colorization signals."
+  (let ((majutsu-process-apply-ansi-colors t)
+        err-file)
+    (cl-letf (((symbol-function 'majutsu-process-file)
+               (lambda (_program _infile destination _display &rest _args)
+                 (setq err-file (cadr destination))
+                 (insert "output\n")
+                 0))
+              ((symbol-function 'ansi-color-apply-on-region)
+               (lambda (&rest _) (error "colorizer failed"))))
+      (with-temp-buffer
+        (should-error (majutsu-jj-wash #'ignore nil "diff"))))
+    (should err-file)
+    (should-not (file-exists-p err-file))))
+
+(ert-deftest majutsu-jj-wash/deletes-stderr-file-when-washer-signals ()
+  "The stderr temp file should be deleted if the washer signals."
+  (let ((majutsu-process-apply-ansi-colors nil)
+        err-file)
+    (cl-letf (((symbol-function 'majutsu-process-file)
+               (lambda (_program _infile destination _display &rest _args)
+                 (setq err-file (cadr destination))
+                 (insert "output\n")
+                 0)))
+      (with-temp-buffer
+        (should-error
+         (majutsu-jj-wash (lambda (&rest _) (error "washer failed")) nil
+           "diff"))))
+    (should err-file)
+    (should-not (file-exists-p err-file))))
 
 (ert-deftest majutsu--jj-insert/returns-error-message-on-failure ()
   "majutsu--jj-insert should return error message when return-error is t and command fails."
@@ -278,6 +428,7 @@ This mirrors Magit's behavior."
 (ert-deftest majutsu-jj-completion-items/uses-native-complete-env ()
   "Native completion should invoke jj's COMPLETE protocol."
   (let ((majutsu-jj-executable "/usr/bin/jj")
+        (majutsu-jj-global-arguments '("--no-pager" "--color=never"))
         seen-program
         seen-args
         seen-complete)
@@ -292,7 +443,8 @@ This mirrors Magit's behavior."
       (should (equal (majutsu-jj-completion-items '("log" "-r" "ma"))
                      '(("main" . "Main bookmark"))))
       (should (equal seen-program "/usr/bin/jj"))
-      (should (equal seen-args '("--" "jj" "log" "-r" "ma")))
+      (should (equal seen-args '("--no-pager" "--color=never"
+                                 "--" "jj" "log" "-r" "ma")))
       (should (equal seen-complete "fish")))))
 
 (ert-deftest majutsu-jj-completion-table/exposes-annotations ()
@@ -376,50 +528,154 @@ This mirrors Magit's behavior."
                      '("ws-a@" "main" "v1.0")))
       (should-not (plist-get data :sources))
       (should-not (plist-get data :annotations))
-      (should-not (plist-get data :entries))
       (should-not (plist-get data :annotation-suffix-function)))))
 
-(ert-deftest majutsu-read-revset/uses-completion-and-allows-free-form ()
-  "Revset reader should use completion metadata and allow free-form input."
-  (let (seen-require-match seen-default seen-category seen-history)
+(ert-deftest majutsu-jj-revset-completion-at-point/uses-current-expression ()
+  "Revset CAPF should ask jj about the current full expression."
+  (let (calls)
+    (with-temp-buffer
+      (insert "main | ")
+      (goto-char (point-max))
+      (let ((majutsu-jj--revset-completion-args '("diff" "-r")))
+        (cl-letf (((symbol-function 'minibuffer-prompt-end)
+                   (lambda () 1))
+                  ((symbol-function 'majutsu-jj--completion-payload)
+                   (lambda (args category)
+                     (push args calls)
+                     (should (eq category 'majutsu-revision))
+                     (let ((annotations (make-hash-table :test #'equal)))
+                       (puthash "main | dev" "Union with dev" annotations)
+                       (list :category 'majutsu-revision
+                             :candidates '("main | dev")
+                             :annotations annotations)))))
+          (pcase-let ((`(,beg ,end ,table . ,props)
+                       (majutsu-jj-revset-completion-at-point)))
+            (should (= beg 1))
+            (should (= end (point-max)))
+            (should-not (plist-member props :exclusive))
+            (should (eq (plist-get props :category) 'majutsu-revision))
+            (should (functionp (plist-get props :annotation-function)))
+            (should (equal (all-completions "main | " table)
+                           '("main | dev")))
+            (should (member '("diff" "-r" "main | ") calls))))))))
+
+(ert-deftest majutsu-jj-revset-completion-at-point/returns-empty-table ()
+  "Revset CAPF should stay active even when jj returns no candidates."
+  (with-temp-buffer
+    (insert "zz")
+    (goto-char (point-max))
+    (let ((majutsu-jj--revset-completion-args '("log" "-r")))
+      (cl-letf (((symbol-function 'minibuffer-prompt-end)
+                 (lambda () 1))
+                ((symbol-function 'majutsu-jj--completion-payload)
+                 (lambda (_args _category)
+                   (list :category 'majutsu-revision
+                         :candidates nil))))
+        (pcase-let ((`(,beg ,end ,table . ,props)
+                     (majutsu-jj-revset-completion-at-point)))
+          (should (= beg 1))
+          (should (= end (point-max)))
+          (should-not (plist-member props :exclusive))
+          (should (eq (plist-get props :category) 'majutsu-revision))
+          (should-not (all-completions "zz" table)))))))
+
+(ert-deftest majutsu-jj--revset-minibuffer-setup/replaces-general-capfs ()
+  "Revset minibuffer setup should isolate jj completion from general CAPFs."
+  (with-temp-buffer
+    (setq-local completion-at-point-functions
+                '(dabbrev-capf majutsu-jj-revset-completion-at-point))
+    (majutsu-jj--revset-minibuffer-setup)
+    (should (equal completion-at-point-functions
+                   '(majutsu-jj-revset-completion-at-point)))))
+
+(ert-deftest majutsu-read-single-revset/uses-completing-read ()
+  "Single-revision reader should use ordinary `completing-read'."
+  (let (seen-history seen-default)
+    (let ((annotations (make-hash-table :test #'equal)))
+      (puthash "main" " Main bookmark" annotations)
+      (cl-letf (((symbol-function 'majutsu-jj--completion-payload)
+                 (lambda (_args _category)
+                   (list :category 'majutsu-revision
+                         :candidates '("main")
+                         :annotations annotations)))
+                ((symbol-function 'completing-read)
+                 (lambda (_prompt table _predicate _require-match _initial hist def)
+                   (let* ((metadata (funcall table "" nil 'metadata))
+                          (properties (cdr metadata))
+                          (annotation-function
+                           (cdr (assq 'annotation-function properties))))
+                     (should (eq (cdr (assq 'category properties))
+                                 'majutsu-revision))
+                     (should (equal (all-completions "" table) '("main")))
+                     (should (equal (funcall annotation-function "main")
+                                    " Main bookmark")))
+                   (setq seen-history hist
+                         seen-default def)
+                   "main")))
+        (should (equal (majutsu-read-single-revset "Rev" "@" '("diff" "--from"))
+                       "main"))
+        (should (eq seen-history 'majutsu-read-revset-history))
+        (should (equal seen-default "@"))))))
+
+(ert-deftest majutsu-read-single-revset/completion-args-do-not-prefetch-payload ()
+  "Selection-style rev readers should defer jj completion until completion runs."
+  (let (payload-called)
+    (cl-letf (((symbol-function 'majutsu-jj--completion-payload)
+               (lambda (&rest _args)
+                 (setq payload-called t)
+                 (ert-fail "Should not prefetch completion payload")))
+              ((symbol-function 'completing-read)
+               (lambda (&rest _args) "main")))
+      (should (equal (majutsu-read-single-revset "Rev" "@" '("diff" "--from"))
+                     "main"))
+      (should-not payload-called))))
+
+(ert-deftest majutsu-read-revset/uses-read-from-minibuffer-and-allows-free-form ()
+  "Revset reader should use plain minibuffer input and allow free-form text."
+  (let (seen-keymap seen-history seen-default)
     (cl-letf (((symbol-function 'majutsu-jj-revset-candidate-data)
                (lambda ()
                  (list :category 'majutsu-revision
-                       :candidates '("main"))))
-              ((symbol-function 'completing-read)
-               (lambda (_prompt table _predicate require-match _initial hist def)
-                 (let ((metadata (funcall table "" nil 'metadata)))
-                   (setq seen-require-match require-match
-                         seen-history hist
-                         seen-default def
-                         seen-category (cdr (assq 'category (cdr metadata)))))
+                       :candidates '("@" "main"))))
+              ((symbol-function 'read-from-minibuffer)
+               (lambda (_prompt _initial keymap _read hist default &optional _inherit)
+                 (setq seen-keymap keymap
+                       seen-history hist
+                       seen-default default)
                  "main")))
       (should (equal (majutsu-read-revset "Rev" "@") "main"))
-      (should (null seen-require-match))
+      (should (eq seen-keymap majutsu-read-revset-map))
       (should (eq seen-history 'majutsu-read-revset-history))
-      (should (equal seen-default "@"))
-      (should (eq seen-category 'majutsu-revision)))))
+      (should (equal seen-default "@")))))
 
-(ert-deftest majutsu-read-optional-revset/uses-completion-and-allows-empty ()
-  "Optional revset reader should use revset metadata and accept empty input."
-  (let (seen-category seen-history seen-default seen-initial)
+(ert-deftest majutsu-read-revset/empty-input-accepts-default ()
+  "Required revset reader should accept DEFAULT on empty input."
+  (cl-letf (((symbol-function 'majutsu-jj-revset-candidate-data)
+             (lambda ()
+               (list :category 'majutsu-revision :candidates '("@"))))
+            ((symbol-function 'read-from-minibuffer)
+             (lambda (&rest _args) "")))
+    (should (equal (majutsu-read-revset "Rev" "@") "@"))))
+
+(ert-deftest majutsu-read-optional-revset/uses-read-from-minibuffer-and-allows-empty ()
+  "Optional revset reader should use minibuffer input and accept empty input."
+  (let (seen-initial seen-history seen-default seen-keymap)
     (cl-letf (((symbol-function 'majutsu-jj-revset-candidate-data)
                (lambda ()
                  (list :category 'majutsu-revision
-                       :candidates '("main"))))
-              ((symbol-function 'completing-read)
-               (lambda (_prompt table _predicate _require-match initial hist def)
-                 (let ((metadata (funcall table "" nil 'metadata)))
-                   (setq seen-initial initial
-                         seen-history hist
-                         seen-default def
-                         seen-category (cdr (assq 'category (cdr metadata)))))
+                       :candidates '("@" "main"))))
+              ((symbol-function 'read-from-minibuffer)
+               (lambda (_prompt initial keymap _read hist default &optional _inherit)
+                 (setq seen-initial initial
+                       seen-keymap keymap
+                       seen-history hist
+                       seen-default default)
                  "")))
       (should-not (majutsu-read-optional-revset "Rev" nil "current"))
       (should (equal seen-initial "current"))
+      (should (eq seen-keymap majutsu-read-revset-map))
       (should (eq seen-history 'majutsu-read-revset-history))
-      (should (null seen-default))
-      (should (eq seen-category 'majutsu-revision)))))
+      (should (null seen-default)))))
 
 (ert-deftest majutsu-thingatpt-jj-revision/accepts-remote-ref-without-face ()
   (with-temp-buffer

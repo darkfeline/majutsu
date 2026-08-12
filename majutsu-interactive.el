@@ -42,23 +42,21 @@
   "Face for selected regions within hunks."
   :group 'majutsu-interactive)
 
-;;; Selection Model
+(defface majutsu-interactive-selected-file
+  '((t :background "#3a4f5f"))
+  "Face for selected whole-file changes."
+  :group 'majutsu-interactive)
 
-(defun majutsu-interactive--selection-buffer ()
-  "Return buffer to operate on for interactive selections."
-  (let ((buf (and (boundp 'transient--original-buffer)
-                  (buffer-live-p transient--original-buffer)
-                  transient--original-buffer)))
-    (or buf (current-buffer))))
+;;; Selection Model
 
 (defun majutsu-interactive-selection-available-p ()
   "Return non-nil when interactive selection is available."
-  (with-current-buffer (majutsu-interactive--selection-buffer)
-    (derived-mode-p 'majutsu-diff-mode)))
+  (derived-mode-p 'majutsu-diff-mode))
 
 (defvar-local majutsu-interactive--selections nil
-  "Hash table mapping hunk-id to selection spec.
-Selection spec is either `:all' for whole hunk, or (BEG . END) for region.")
+  "Hash table mapping hunk or file selection ids to selection specs.
+A spec is `:all' for a complete hunk or file change, or (BEG . END) for a
+region within a hunk.")
 
 (defvar-local majutsu-interactive--overlays nil
   "List of overlays for selection visualization.")
@@ -71,6 +69,18 @@ Selection spec is either `:all' for whole hunk, or (BEG . END) for region.")
   "Return the file name for hunk SECTION."
   (let ((val (oref section value)))
     (if (consp val) (car val) val)))
+
+(defun majutsu-interactive--file-id (file)
+  "Return the selection identifier for whole-file FILE."
+  (list :file file))
+
+(defun majutsu-interactive--file-id-p (id)
+  "Return non-nil when ID identifies a whole-file selection."
+  (and (consp id) (eq (car id) :file)))
+
+(defun majutsu-interactive--file-id-file (id)
+  "Return the path stored in whole-file selection ID."
+  (cadr id))
 
 (defun majutsu-interactive--ensure-selections ()
   "Ensure selections hash table exists."
@@ -99,14 +109,13 @@ Selection spec is either `:all' for whole hunk, or (BEG . END) for region.")
   (with-current-buffer (or buffer (current-buffer))
     (majutsu-interactive--has-selections-p)))
 
-(defun majutsu-interactive-build-patch-if-selected (&optional buffer invert include-all-files context-on-added)
+(defun majutsu-interactive-build-patch-if-selected (&optional buffer invert include-all-files)
   "Return patch for BUFFER if there are selections, otherwise nil.
 When INVERT is non-nil, invert the selection within each hunk.
-When INCLUDE-ALL-FILES is non-nil, include hunks from all files in invert mode.
-When CONTEXT-ON-ADDED is non-nil, treat unselected added lines as context."
+When INCLUDE-ALL-FILES is non-nil, include hunks from all files in invert mode."
   (with-current-buffer (or buffer (current-buffer))
     (when (majutsu-interactive--has-selections-p)
-      (majutsu-interactive--build-patch invert include-all-files context-on-added))))
+      (majutsu-interactive--build-patch invert include-all-files))))
 
 ;;; Selection Functions
 
@@ -137,8 +146,46 @@ When CONTEXT-ON-ADDED is non-nil, treat unselected added lines as context."
        magit-root-section))
     result))
 
+(defun majutsu-interactive--file-section-for-file (file)
+  "Find the real diff file section for FILE, ignoring diffstat if possible."
+  (let (fallback result)
+    (when (and file magit-root-section)
+      (magit-map-sections
+       (lambda (section)
+         (when (and (magit-section-match 'jj-file section)
+                    (equal (oref section value) file))
+           (unless fallback (setq fallback section))
+           (when (and (not result) (oref section header))
+             (setq result section))))
+       magit-root-section))
+    (or result fallback)))
+
+(defun majutsu-interactive--file-section-hunks (file-section)
+  "Return the hunk children of FILE-SECTION."
+  (seq-filter (lambda (child) (magit-section-match 'jj-hunk child))
+              (oref file-section children)))
+
+(defun majutsu-interactive--whole-file-selection-allowed-p ()
+  "Return non-nil when the active transient supports whole-file selections."
+  (and (boundp 'transient-current-command)
+       (memq transient-current-command
+             '(majutsu-split majutsu-squash majutsu-restore))))
+
+(defun majutsu-interactive--toggle-whole-file (file-section)
+  "Toggle the whole-file selection represented by FILE-SECTION."
+  (unless (majutsu-interactive--whole-file-selection-allowed-p)
+    (user-error "Whole-file selections are supported by Split, Squash, and Restore"))
+  (unless (majutsu-diff-file-metadata file-section)
+    (user-error
+     "Cannot verify this whole-file selection against structured metadata from jj; refresh the diff and try again"))
+  (let* ((id (majutsu-interactive--file-id (oref file-section value)))
+         (current (majutsu-interactive--get-selection id)))
+    (majutsu-interactive--set-selection id (unless current :all))
+    (majutsu-interactive--render-overlays)
+    (message "%s whole-file change" (if current "Deselected" "Selected"))))
+
 (defun majutsu-interactive-toggle-file ()
-  "Toggle selection of all hunks in the file at point."
+  "Toggle all hunks, or a whole-file change with no text hunks, at point."
   (interactive)
   (let (file-section)
     (magit-section-case
@@ -146,25 +193,28 @@ When CONTEXT-ON-ADDED is non-nil, treat unselected added lines as context."
       (jj-file (setq file-section it)))
     (let ((file (and file-section (oref file-section value))))
       (when (and file-section (magit-section-match 'jj-file file-section))
-        (unless (seq-some (lambda (child) (magit-section-match 'jj-hunk child))
-                          (oref file-section children))
-          (setq file-section (majutsu-interactive--file-section-with-hunks file)))
+        (unless (majutsu-interactive--file-section-hunks file-section)
+          (setq file-section
+                (or (majutsu-interactive--file-section-with-hunks file)
+                    (majutsu-interactive--file-section-for-file file))))
         (unless file-section
-          (user-error "No hunks for file at point"))
-        (let* ((hunks (oref file-section children))
-               (all-selected (cl-every
-                              (lambda (h)
-                                (majutsu-interactive--get-selection
-                                 (majutsu-interactive--hunk-id h)))
-                              hunks)))
-          (dolist (hunk hunks)
-            (when (magit-section-match 'jj-hunk hunk)
-              (majutsu-interactive--set-selection
-               (majutsu-interactive--hunk-id hunk)
-               (unless all-selected :all))))
-          (majutsu-interactive--render-overlays)
-          (message "%s all hunks in file"
-                   (if all-selected "Deselected" "Selected")))))))
+          (user-error "No file change at point"))
+        (let ((hunks (majutsu-interactive--file-section-hunks file-section)))
+          (if (null hunks)
+              (majutsu-interactive--toggle-whole-file file-section)
+            (let ((all-selected
+                   (cl-every
+                    (lambda (h)
+                      (majutsu-interactive--get-selection
+                       (majutsu-interactive--hunk-id h)))
+                    hunks)))
+              (dolist (hunk hunks)
+                (majutsu-interactive--set-selection
+                 (majutsu-interactive--hunk-id hunk)
+                 (unless all-selected :all)))
+              (majutsu-interactive--render-overlays)
+              (message "%s all hunks in file"
+                       (if all-selected "Deselected" "Selected")))))))))
 
 (defun majutsu-interactive--normalize-line-range (start end limit-start limit-end)
   "Return a line-aligned range between START and END.
@@ -229,11 +279,6 @@ The range is clamped to LIMIT-START and LIMIT-END."
 
 ;;; Transient Selection Infixes
 
-(defun majutsu-interactive--call-in-selection-buffer (fn)
-  "Call FN in the selection buffer."
-  (with-current-buffer (majutsu-interactive--selection-buffer)
-    (funcall fn)))
-
 (transient-define-suffix majutsu-interactive:select-hunk ()
   "Select hunk."
   :key "H"
@@ -241,7 +286,7 @@ The range is clamped to LIMIT-START and LIMIT-END."
   :if 'majutsu-interactive-selection-available-p
   :transient t
   (interactive)
-  (majutsu-interactive--call-in-selection-buffer #'majutsu-interactive-toggle-hunk))
+  (majutsu-interactive-toggle-hunk))
 
 (transient-define-suffix majutsu-interactive:select-file ()
   "Select file."
@@ -250,7 +295,7 @@ The range is clamped to LIMIT-START and LIMIT-END."
   :if 'majutsu-interactive-selection-available-p
   :transient t
   (interactive)
-  (majutsu-interactive--call-in-selection-buffer #'majutsu-interactive-toggle-file))
+  (majutsu-interactive-toggle-file))
 
 (transient-define-suffix majutsu-interactive:select-region ()
   "Select region."
@@ -259,7 +304,7 @@ The range is clamped to LIMIT-START and LIMIT-END."
   :if 'majutsu-interactive-selection-available-p
   :transient t
   (interactive)
-  (majutsu-interactive--call-in-selection-buffer #'majutsu-interactive-toggle-region))
+  (majutsu-interactive-toggle-region))
 
 ;;; Overlay Rendering
 
@@ -274,21 +319,27 @@ The range is clamped to LIMIT-START and LIMIT-END."
   (let ((selections majutsu-interactive--selections))
     (when selections
       (maphash
-       (lambda (hunk-id spec)
-         (when-let* ((section (majutsu-interactive--find-hunk-section hunk-id)))
-           (cond
-            ((eq spec :all)
-             (let ((ov (make-overlay (oref section start) (oref section end))))
-               (overlay-put ov 'face 'majutsu-interactive-selected-hunk)
-               (overlay-put ov 'evaporate t)
-               (push ov majutsu-interactive--overlays)))
-            ((consp spec)
-             (let ((ranges (if (and spec (consp (car spec))) spec (list spec))))
-               (dolist (range ranges)
-                 (let ((ov (make-overlay (car range) (cdr range))))
-                   (overlay-put ov 'face 'majutsu-interactive-selected-region)
-                   (overlay-put ov 'evaporate t)
-                   (push ov majutsu-interactive--overlays))))))))
+       (lambda (id spec)
+         (if (majutsu-interactive--file-id-p id)
+             (when-let* ((section (majutsu-interactive--find-file-section id)))
+               (let ((ov (make-overlay (oref section start) (oref section end))))
+                 (overlay-put ov 'face 'majutsu-interactive-selected-file)
+                 (overlay-put ov 'evaporate t)
+                 (push ov majutsu-interactive--overlays)))
+           (when-let* ((section (majutsu-interactive--find-hunk-section id)))
+             (cond
+              ((eq spec :all)
+               (let ((ov (make-overlay (oref section start) (oref section end))))
+                 (overlay-put ov 'face 'majutsu-interactive-selected-hunk)
+                 (overlay-put ov 'evaporate t)
+                 (push ov majutsu-interactive--overlays)))
+              ((consp spec)
+               (let ((ranges (if (and spec (consp (car spec))) spec (list spec))))
+                 (dolist (range ranges)
+                   (let ((ov (make-overlay (car range) (cdr range))))
+                     (overlay-put ov 'face 'majutsu-interactive-selected-region)
+                     (overlay-put ov 'evaporate t)
+                     (push ov majutsu-interactive--overlays)))))))))
        selections))))
 
 (defun majutsu-interactive--find-hunk-section (hunk-id)
@@ -304,6 +355,11 @@ The range is clamped to LIMIT-START and LIMIT-END."
         (walk magit-root-section)))
     result))
 
+(defun majutsu-interactive--find-file-section (file-id)
+  "Find the real diff section identified by whole-file FILE-ID."
+  (majutsu-interactive--file-section-for-file
+   (majutsu-interactive--file-id-file file-id)))
+
 ;;; Patch Generation
 
 (defun majutsu-interactive--collect-selected-hunks ()
@@ -317,6 +373,82 @@ Returns list of (FILE-SECTION HUNK-SECTION SPEC)."
            (push (list (oref hunk parent) hunk spec) result)))
        majutsu-interactive--selections))
     (nreverse result)))
+
+(defun majutsu-interactive--hunkless-file-sections ()
+  "Return metadata-backed file sections that have no text hunks.
+The result follows the displayed diff order, rather than the unspecified
+iteration order of the selection hash table."
+  (let (result)
+    (when magit-root-section
+      (magit-map-sections
+       (lambda (section)
+         (when (and (magit-section-match 'jj-file section)
+                    (null (majutsu-interactive--file-section-hunks section))
+                    (majutsu-diff-file-metadata section))
+           (push section result)))
+       magit-root-section))
+    (nreverse result)))
+
+(defun majutsu-interactive--whole-file-selected-p (file-section)
+  "Return non-nil when FILE-SECTION is selected as a whole file."
+  (majutsu-interactive--get-selection
+   (majutsu-interactive--file-id (oref file-section value))))
+
+(defun majutsu-interactive--collect-selected-files ()
+  "Return selected hunkless file sections in displayed diff order."
+  (seq-filter #'majutsu-interactive--whole-file-selected-p
+              (majutsu-interactive--hunkless-file-sections)))
+
+(defun majutsu-interactive--collect-unselected-files ()
+  "Return unselected hunkless file sections in displayed diff order."
+  (seq-remove #'majutsu-interactive--whole-file-selected-p
+              (majutsu-interactive--hunkless-file-sections)))
+
+(defun majutsu-interactive--safe-relative-path (path)
+  "Return PATH, or signal a user error if it is unsafe for the helper tool."
+  (unless (and (stringp path)
+               (not (string-empty-p path))
+               (not (file-name-absolute-p path))
+               (not (string= path "."))
+               (not (string-match-p "\0" path))
+               (not (member ".." (split-string path "/" t))))
+    (user-error "Unsafe whole-file selection path: %S" path))
+  path)
+
+(defun majutsu-interactive--file-change (file-section)
+  "Return a validated structured file change from FILE-SECTION metadata.
+Never infer filesystem paths from rendered Git patch headers."
+  (let ((metadata (majutsu-diff-file-metadata file-section)))
+    (unless metadata
+      (user-error
+       "Cannot verify this whole-file selection against structured metadata from jj; refresh the diff and try again"))
+    (let* ((status (plist-get metadata :status))
+           (path (majutsu-interactive--safe-relative-path
+                  (plist-get metadata :target)))
+           (source (and (member status '("renamed" "copied"))
+                        (majutsu-interactive--safe-relative-path
+                         (plist-get metadata :source)))))
+      (list :status status :source source :target path))))
+
+(defun majutsu-interactive--file-operation (change)
+  "Return the forward whole-file operation represented by CHANGE."
+  (let ((status (plist-get change :status))
+        (path (plist-get change :target))
+        (source (plist-get change :source)))
+    (pcase status
+      ("added" (list :action 'add :path path))
+      ("modified" (list :action 'modify :path path))
+      ("removed" (list :action 'delete :path path))
+      ("renamed" (list :action 'rename :source source :path path))
+      ("copied" (list :action 'copy :source source :path path))
+      (_ (user-error "Unsupported whole-file jj diff status: %S" status)))))
+
+(defun majutsu-interactive--build-file-operations (file-sections)
+  "Return forward whole-file operations for FILE-SECTIONS."
+  (mapcar (lambda (section)
+            (majutsu-interactive--file-operation
+             (majutsu-interactive--file-change section)))
+          file-sections))
 
 (defun majutsu-interactive--collect-hunks-by-file ()
   "Return hash table of FILE-SECTION to list of HUNK-SECTIONS."
@@ -394,11 +526,10 @@ Each entry is (TEXT TYPE BOL EOL)."
         (forward-line 1)))
     (nreverse lines)))
 
-(defun majutsu-interactive--build-hunk-patch (section spec &optional invert context-on-added)
+(defun majutsu-interactive--build-hunk-patch (section spec &optional invert)
   "Build a patch hunk for SECTION using SPEC and INVERT.
 SPEC is `:all' or list of (BEG . END) ranges.
 When INVERT is non-nil, invert selection for change lines.
-When CONTEXT-ON-ADDED is non-nil, treat unselected added lines as context.
 Return a hunk string or nil when no change lines remain."
   (let* ((header (majutsu-interactive--hunk-header section))
          (parsed (majutsu-interactive--parse-hunk-header header))
@@ -421,12 +552,11 @@ Return a hunk string or nil when no change lines remain."
                              (majutsu-interactive--line-selected-p bol eol ranges)
                            t))
                (include-change (if invert (not selected) selected))
-               (convert-added (and context-on-added (eq type 'added) (not include-change)))
-               (convert-removed (and (not context-on-added) (eq type 'removed) (not include-change)))
+               (omitted-removed (and (eq type 'removed) (not include-change)))
                (include (pcase type
                           ('context t)
-                          ('added (or include-change convert-added))
-                          ('removed (or include-change convert-removed))
+                          ('added include-change)
+                          ('removed t)
                           ('meta prev-included-line)
                           (_ nil)))
                (old-inc (pcase type
@@ -445,11 +575,7 @@ Return a hunk string or nil when no change lines remain."
                   (setq has-change t))
                 (setq prev-included-line (memq type '(context added removed)))
                 (cond
-                 (convert-added
-                  (setq old-len (1+ old-len))
-                  (setq new-len (1+ new-len))
-                  (push (concat " " (substring text 1)) selected-lines))
-                 (convert-removed
+                 (omitted-removed
                   (setq old-len (1+ old-len))
                   (setq new-len (1+ new-len))
                   (push (concat " " (substring text 1)) selected-lines))
@@ -476,28 +602,18 @@ Return a hunk string or nil when no change lines remain."
                 header)))
         (concat hunk-header body)))))
 
-(defun majutsu-interactive--file-is-new-p (file-section)
-  "Return non-nil if FILE-SECTION represents a new file."
-  (let ((header (oref file-section header)))
-    (string-match-p "^--- /dev/null$" header)))
-
-(defun majutsu-interactive--build-file-patch (file-section hunks-with-specs &optional invert context-on-added)
+(defun majutsu-interactive--build-file-patch (file-section hunks-with-specs &optional invert)
   "Build patch string for FILE-SECTION with HUNKS-WITH-SPECS.
 HUNKS-WITH-SPECS is list of (HUNK-SECTION SPEC [INVERT]).
-When INVERT is non-nil, invert selected hunks by default.
-When CONTEXT-ON-ADDED is non-nil, treat unselected added lines as context.
-Note: context-on-added is disabled for new files (--- /dev/null)."
+When INVERT is non-nil, invert selected hunks by default."
   (let ((header (oref file-section header))
-        (hunk-patches nil)
-        ;; New files cannot have context lines, so disable context-on-added
-        (effective-context-on-added (and context-on-added
-                                         (not (majutsu-interactive--file-is-new-p file-section)))))
+        (hunk-patches nil))
     (dolist (hs hunks-with-specs)
       (let* ((hunk (nth 0 hs))
              (spec (nth 1 hs))
              (hunk-invert (if (> (length hs) 2) (nth 2 hs) invert))
              (hunk-patch (majutsu-interactive--build-hunk-patch
-                          hunk spec hunk-invert effective-context-on-added)))
+                          hunk spec hunk-invert)))
         (when hunk-patch
           (push hunk-patch hunk-patches))))
     (when hunk-patches
@@ -505,16 +621,13 @@ Note: context-on-added is disabled for new files (--- /dev/null)."
               (mapconcat #'identity (nreverse hunk-patches) "")))))
 
 
-(defun majutsu-interactive--build-patch (&optional invert include-all-files context-on-added)
+(defun majutsu-interactive--build-patch (&optional invert include-all-files)
   "Build complete patch from current selections.
 When INVERT is non-nil, select non-matching change lines.
 When INCLUDE-ALL-FILES is non-nil, include hunks from all files in invert mode.
-When CONTEXT-ON-ADDED is non-nil, treat unselected added lines as context.
 Returns patch string or nil if no selections."
   (let* ((selected (majutsu-interactive--collect-selected-hunks))
          (by-file (make-hash-table :test 'eq)))
-    (unless selected
-      (user-error "No hunks selected"))
     ;; Group by file section
     (dolist (item selected)
       (let ((file (car item))
@@ -530,7 +643,7 @@ Returns patch string or nil if no selections."
          (lambda (file hunks)
            (let ((hunks (nreverse hunks)))
              (when-let* ((patch (majutsu-interactive--build-file-patch
-                                 file hunks invert context-on-added)))
+                                 file hunks invert)))
                (push patch patches))))
          by-file))
        (include-all-files
@@ -549,7 +662,7 @@ Returns patch string or nil if no selections."
                    (push (list hunk :all nil) expanded))))
              (setq expanded (nreverse expanded))
              (when-let* ((patch (majutsu-interactive--build-file-patch
-                                 file expanded invert context-on-added)))
+                                 file expanded invert)))
                (push patch patches))))
          all-hunks-by-file))
        (t
@@ -570,12 +683,42 @@ Returns patch string or nil if no selections."
                    (push (list hunk :all nil) expanded))))
              (setq expanded (nreverse expanded))
              (when-let* ((patch (majutsu-interactive--build-file-patch
-                                 file expanded invert context-on-added)))
+                                 file expanded invert)))
                (push patch patches))))
          by-file)))
       (when patches
         (majutsu-interactive--fixup-patch
          (mapconcat #'identity (nreverse patches) ""))))))
+
+(defun majutsu-interactive-build-replay-plan-if-selected (&optional buffer mode)
+  "Return a plan that reconstructs the editor's right tree from selections.
+MODE is `selected' for Split and Squash, or `complement' for Restore.  A
+selected plan starts from the editor's left tree and replays selected changes
+from its initial right tree.  A complement plan starts from the initial right
+tree and replays unselected changes from the left tree.  Both plans apply
+their text patches forward; this keeps new-file and copy patches valid.
+
+The returned plist contains :base, :payload-root, :patch, and :file-ops, or
+nil when BUFFER has no selections."
+  (with-current-buffer (or buffer (current-buffer))
+    (when (majutsu-interactive--has-selections-p)
+      (pcase (or mode 'selected)
+        ('selected
+         (list :base 'left
+               :payload-root 'right
+               :patch (and (majutsu-interactive--collect-selected-hunks)
+                           (majutsu-interactive--build-patch))
+               :file-ops
+               (majutsu-interactive--build-file-operations
+                (majutsu-interactive--collect-selected-files))))
+        ('complement
+         (list :base 'right
+               :payload-root 'left
+               :patch (majutsu-interactive--build-patch t t)
+               :file-ops
+               (majutsu-interactive--build-file-operations
+                (majutsu-interactive--collect-unselected-files))))
+        (_ (error "Unknown replay plan mode: %S" mode))))))
 
 
 (defun majutsu-interactive--fixup-patch (patch)
@@ -588,34 +731,35 @@ Returns patch string or nil if no selections."
 
 ;;; Tool Invocation
 
-(defvar majutsu-interactive--temp-dir nil
-  "Temporary directory for patch files.")
+(defun majutsu-interactive--make-operation-temp-dir ()
+  "Create and return a private nearby directory for one jj operation."
+  (make-nearby-temp-file "majutsu-interactive-" t))
 
-(defvar majutsu-interactive--temp-dir-remote nil
-  "Remote prefix associated with `majutsu-interactive--temp-dir'.")
-
-(defun majutsu-interactive--temp-dir ()
-  "Return or create temporary directory."
-  (let ((remote (file-remote-p default-directory)))
-    (unless (and majutsu-interactive--temp-dir
-                 (equal remote majutsu-interactive--temp-dir-remote)
-                 (file-directory-p majutsu-interactive--temp-dir))
-      (setq majutsu-interactive--temp-dir
-            (make-nearby-temp-file "majutsu-interactive-" t)
-            majutsu-interactive--temp-dir-remote remote)))
-  majutsu-interactive--temp-dir)
-
-(defun majutsu-interactive--write-patch (patch)
-  "Write PATCH to a temporary file and return its path."
-  (let ((file (expand-file-name "patch.diff" (majutsu-interactive--temp-dir))))
+(defun majutsu-interactive--write-patch (patch directory)
+  "Write PATCH to a temporary file in DIRECTORY and return its path."
+  (let ((file (expand-file-name "patch.diff" directory)))
     (with-temp-file file
       (insert patch))
     file))
 
-(defun majutsu-interactive--write-applypatch-script (reverse)
-  "Write the applypatch helper script and return its path.
-When REVERSE is non-nil, reset $right to $left state first, then apply patch."
-  (let ((script (expand-file-name "applypatch.sh" (majutsu-interactive--temp-dir))))
+(defun majutsu-interactive--script-path (root path)
+  "Return a safely shell-quoted PATH beneath shell variable ROOT."
+  (format "\"$%s\"/%s" root (shell-quote-argument path)))
+
+(defun majutsu-interactive--write-applypatch-script (plan directory)
+  "Write PLAN's applypatch helper script and return its path.
+PLAN describes the editor right tree with :base (`left' or `right'),
+:payload-root (`left' or `right'), a forward text patch, and explicit
+whole-file operations.  Paths needed by FILE-OPS are snapshotted from the
+payload root before the right tree is rebuilt.  Write the script in DIRECTORY."
+  (let* ((base (plist-get plan :base))
+         (payload-root (plist-get plan :payload-root))
+         (file-ops (plist-get plan :file-ops))
+         (script (expand-file-name "applypatch.sh" directory)))
+    (unless (memq base '(left right))
+      (error "Unknown replay plan base: %S" base))
+    (unless (memq payload-root '(left right))
+      (error "Unknown replay plan payload root: %S" payload-root))
     (with-temp-file script
       (insert "#!/bin/sh\n")
       (insert "# Majutsu applypatch helper\n")
@@ -623,31 +767,73 @@ When REVERSE is non-nil, reset $right to $left state first, then apply patch."
       (insert "LEFT=\"$1\"\n")
       (insert "RIGHT=\"$2\"\n")
       (insert "PATCH=\"$3\"\n")
-      (when reverse
-        ;; For split/squash: reset $right to $left (parent) state first
-        ;; Then apply the patch containing remaining content
-        (insert "# Reset right to left state\n")
-        (insert "rm -rf \"$RIGHT\"/* 2>/dev/null\n")
-        (insert "rm -rf \"$RIGHT\"/.[!.]* 2>/dev/null\n")
-        (insert "cp -a \"$LEFT\"/. \"$RIGHT\"/ 2>/dev/null || true\n"))
-      (insert "cd \"$RIGHT\"\n")
-      ;; Try git apply with --recount which recalculates line numbers
-      (insert "git apply --recount --unidiff-zero -v \"$PATCH\" 2>&1 && exit 0\n")
-      ;; Fallback: init git repo for 3way merge
-      (insert "git init -q 2>/dev/null\n")
-      (insert "git add -A 2>/dev/null\n")
-      (insert "git commit -q -m 'base' --allow-empty 2>/dev/null\n")
-      (insert "git apply --3way --recount -v \"$PATCH\" 2>&1\n")
-      (insert "EXIT=$?\n")
-      (insert "rm -rf .git 2>/dev/null\n")
-      (insert "exit $EXIT\n"))
+      (insert (format "PAYLOAD=\"$%s\"\n" (upcase (symbol-name payload-root))))
+      (insert "majutsu_apply_patch() {\n")
+      (insert "  [ -s \"$PATCH\" ] || return 0\n")
+      (insert "  git apply --recount --unidiff-zero -v \"$PATCH\" 2>&1 && return 0\n")
+      (insert "  git init -q || return $?\n")
+      (insert "  git add -A || return $?\n")
+      (insert "  git -c user.name=Majutsu -c user.email=majutsu.invalid commit -q -m base --allow-empty || return $?\n")
+      (insert "  git apply --3way --recount -v \"$PATCH\" 2>&1\n")
+      (insert "  STATUS=$?\n")
+      (insert "  rm -rf -- .git || return $?\n")
+      (insert "  return $STATUS\n")
+      (insert "}\n")
+      (when file-ops
+        (insert "majutsu_remove() { rm -rf -- \"$1\"; }\n")
+        (insert "majutsu_copy() {\n")
+        (insert "  mkdir -p -- \"$(dirname -- \"$2\")\" || return $?\n")
+        (insert "  cp -a -- \"$1\" \"$2\"\n")
+        (insert "}\n")
+        (insert "PRESERVED=$(mktemp -d \"${TMPDIR:-/tmp}/majutsu-interactive-right.XXXXXX\") || exit $?\n")
+        (insert "majutsu_cleanup() { rm -rf -- \"$PRESERVED\"; }\n")
+        (insert "trap majutsu_cleanup 0 1 2 3 15\n")
+        (dolist (op file-ops)
+          (when (memq (plist-get op :action) '(add modify rename copy))
+            (let ((path (plist-get op :path)))
+              (insert
+               (format "majutsu_copy %s %s || exit $?\n"
+                       (majutsu-interactive--script-path "PAYLOAD" path)
+                       (majutsu-interactive--script-path "PRESERVED" path)))))))
+      (when (eq base 'left)
+        (insert "# Rebuild right from left state\n")
+        (insert "find \"$RIGHT\" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + || exit $?\n")
+        (insert "cp -a -- \"$LEFT\"/. \"$RIGHT\"/ || exit $?\n"))
+      (insert "cd \"$RIGHT\" || exit $?\n")
+      (insert "majutsu_apply_patch || exit $?\n")
+      (dolist (op file-ops)
+        (let* ((action (plist-get op :action))
+               (path (plist-get op :path))
+               (destination (majutsu-interactive--script-path "RIGHT" path))
+               (preserved (majutsu-interactive--script-path "PRESERVED" path)))
+          (pcase action
+            ((or 'add 'modify)
+             (insert (format "majutsu_remove %s || exit $?\n" destination))
+             (insert (format "majutsu_copy %s %s || exit $?\n"
+                             preserved destination)))
+            ('delete
+             (insert (format "majutsu_remove %s || exit $?\n" destination)))
+            ('rename
+             (insert
+              (format "majutsu_remove %s || exit $?\n"
+                      (majutsu-interactive--script-path
+                       "RIGHT" (plist-get op :source))))
+             (insert (format "majutsu_remove %s || exit $?\n" destination))
+             (insert (format "majutsu_copy %s %s || exit $?\n"
+                             preserved destination)))
+            ('copy
+             (insert (format "majutsu_remove %s || exit $?\n" destination))
+             (insert (format "majutsu_copy %s %s || exit $?\n"
+                             preserved destination)))
+            (_ (error "Unknown whole-file operation: %S" action)))))
+      (insert "exit 0\n"))
     (set-file-modes script #o755)
     script))
 
-(defun majutsu-interactive--build-tool-config (patch-file reverse)
-  "Build jj --config arguments for applypatch tool with PATCH-FILE.
-When REVERSE is non-nil, the script will apply the patch in reverse."
-  (let* ((script (majutsu-interactive--write-applypatch-script reverse))
+(defun majutsu-interactive--build-tool-config (patch-file plan directory)
+  "Build jj --config arguments for applypatch PLAN with PATCH-FILE.
+Write the helper script in DIRECTORY."
+  (let* ((script (majutsu-interactive--write-applypatch-script plan directory))
          (script-path (majutsu-convert-filename-for-jj script))
          (patch-path (majutsu-convert-filename-for-jj patch-file)))
     (list
@@ -658,16 +844,65 @@ When REVERSE is non-nil, the script will apply the patch in reverse."
 
 ;;; Pending Operation Flow
 
-(defun majutsu-interactive-run-with-patch (command args patch &optional reverse)
-  "Run jj COMMAND with ARGS, applying PATCH via custom tool.
-If REVERSE is non-nil, apply the patch in reverse using git apply -R."
-  (let* ((patch-file (majutsu-interactive--write-patch patch))
-         (tool-config (majutsu-interactive--build-tool-config patch-file reverse))
-         (full-args (append (list command)
-                            args
-                            (list "-i" "--tool" "majutsu-applypatch")
-                            tool-config)))
-    (majutsu-run-jj-with-editor full-args)))
+(defun majutsu-interactive--delete-operation-temp-dir (directory)
+  "Best-effort removal of operation DIRECTORY."
+  (when (and directory (file-exists-p directory))
+    (ignore-errors (delete-directory directory t))))
+
+(defun majutsu-interactive--temp-dir-process-sentinel (process event)
+  "Run PROCESS's original sentinel for EVENT.
+Remove its temporary directory when PROCESS exits or is signaled."
+  (let ((original (process-get process 'majutsu-interactive-original-sentinel)))
+    (unwind-protect
+        (when original
+          (funcall original process event))
+      (when (memq (process-status process) '(exit signal))
+        (majutsu-interactive--delete-operation-temp-dir
+         (process-get process 'majutsu-interactive-temp-dir))))))
+
+(defun majutsu-interactive--retain-temp-dir-for-process (process directory)
+  "Keep DIRECTORY until asynchronous PROCESS exits."
+  (if (and (processp process) (process-live-p process))
+      (let ((original (process-sentinel process)))
+        (process-put process 'majutsu-interactive-temp-dir directory)
+        (process-put process 'majutsu-interactive-original-sentinel
+                     original)
+        (set-process-sentinel process
+                              #'majutsu-interactive--temp-dir-process-sentinel)
+        ;; The process can exit after the first liveness check but before the
+        ;; replacement sentinel is installed.  In that case the old sentinel
+        ;; may already have consumed the only exit event, so clean up here.
+        (unless (process-live-p process)
+          (ignore-errors (set-process-sentinel process original))
+          (process-put process 'majutsu-interactive-temp-dir nil)
+          (process-put process 'majutsu-interactive-original-sentinel nil)
+          (majutsu-interactive--delete-operation-temp-dir directory))
+        t)
+    nil))
+
+(defun majutsu-interactive-run-replay-plan (command args filesets plan)
+  "Run jj COMMAND with ARGS and FILESETS using replay PLAN.
+PLAN reconstructs the merge editor's right tree from its selected or
+complemented text and whole-file changes."
+  (let ((directory (majutsu-interactive--make-operation-temp-dir))
+        retained)
+    (unwind-protect
+        (let* ((patch-file (majutsu-interactive--write-patch
+                            (or (plist-get plan :patch) "") directory))
+               (tool-config (majutsu-interactive--build-tool-config
+                             patch-file plan directory))
+               (args (append args
+                             (list "-i" "--tool" "majutsu-applypatch")
+                             tool-config))
+               (full-args
+                (cons command (majutsu-jj-append-filesets args filesets)))
+               (process (majutsu-run-jj-with-editor full-args)))
+          (setq retained
+                (majutsu-interactive--retain-temp-dir-for-process
+                 process directory))
+          process)
+      (unless retained
+        (majutsu-interactive--delete-operation-temp-dir directory)))))
 
 ;;; _
 (provide 'majutsu-interactive)

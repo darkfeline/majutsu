@@ -19,6 +19,9 @@
 (require 'majutsu-jj)
 (require 'majutsu-base)
 (require 'majutsu-process)
+(require 'majutsu-selection)
+(require 'majutsu-transient)
+(require 'cl-lib)
 (require 'transient)
 
 ;;; Transient UX integration
@@ -47,6 +50,62 @@ are also commonly invoked directly."
           (const :tag "Selected" selected)
           (const :tag "Current" current)
           (const :tag "Never" never)))
+
+(defun majutsu--transient-default-action-set (symbol value)
+  "Set SYMBOL to VALUE after validating it as a key description."
+  (unless (and (stringp value)
+               (> (length value) 0)
+               (condition-case nil
+                   (let ((keys (kbd value)))
+                     (or (stringp keys) (vectorp keys)))
+                 (error nil)))
+    (user-error "Invalid transient key: %S" value))
+  (set-default symbol value))
+
+(defcustom majutsu-transient-default-action "RET"
+  "Key used for default action suffixes in Majutsu transients.
+
+This controls Majutsu transient suffixes that perform the primary action
+for their prefix, such as executing a rebase, squash, split, or upload.
+When such a suffix also has a command-specific key, this key is bound as
+an alias on the same menu row.  Set this to another key description, such
+as \".\", to move the default action key."
+  :group 'majutsu
+  :type 'string
+  :set #'majutsu--transient-default-action-set)
+
+(defclass majutsu-transient-default-action-suffix
+  (majutsu-transient-key-alias-suffix transient-suffix)
+  ((advice* :initform #'majutsu--transient-with-selection-buffer))
+  "Transient suffix with `majutsu-transient-default-action' as default key.")
+
+(cl-defmethod majutsu-transient-key-aliases
+  ((_obj majutsu-transient-default-action-suffix))
+  (append (cl-call-next-method) (list majutsu-transient-default-action)))
+
+(defun majutsu--transient-with-selection-buffer (fn &rest args)
+  "Call FN with ARGS in the active selection session buffer.
+
+Majutsu transients store their originating buffer in `transient-scope'.
+Running default action suffixes in that buffer keeps repository context,
+`default-directory', and buffer-local selection state consistent even if the
+transient UI or another callback changes the current buffer.  If no Majutsu
+  selection session is active, call FN in the current buffer."
+  (let ((scope (transient-scope)))
+    (if (majutsu-selection-session-p scope)
+        (let ((buffer (majutsu-selection-session-buffer scope)))
+          (unless (buffer-live-p buffer)
+            (user-error "Selection buffer is no longer live"))
+          (with-current-buffer buffer
+            (apply fn args)))
+      (apply fn args))))
+
+;; Do not set `key' as a class initform: suffix prototypes are created at
+;; load time, but this option should be read when each transient is shown.
+(cl-defmethod transient--init-suffix-key ((obj majutsu-transient-default-action-suffix))
+  (if (slot-boundp obj 'key)
+      (cl-call-next-method)
+    (oset obj key majutsu-transient-default-action)))
 
 (defun majutsu--transient--majutsu-prefix-p ()
   "Return non-nil when the active transient prefix is a Majutsu command."
@@ -198,7 +257,30 @@ global session value, global saved value, and finally DEFAULT-PROPERTY on MODE."
     (setf (alist-get key transient-values) value)
     (transient-save-values)))
 
-(defclass majutsu-repository-transient-prefix (transient-prefix)
+(defun majutsu-filesets-split-transient-value (value)
+  "Return (ARGS FILESETS) from transient VALUE.
+ARGS contains ordinary option arguments.  FILESETS contains the values
+from `transient-files' groups, without the -- separator."
+  (let (args filesets)
+    (dolist (arg value)
+      (if (and (consp arg) (equal (car arg) "--"))
+          (setq filesets (append filesets (cdr arg)))
+        (push arg args)))
+    (list (nreverse args) filesets)))
+
+(defun majutsu-filesets-build-transient-value (args filesets)
+  "Return transient value for ARGS and FILESETS."
+  (if filesets
+      `(("--" ,@filesets) ,@args)
+    args))
+
+(defun majutsu-jj-append-filesets (args filesets)
+  "Return jj ARGS followed by -- and FILESETS."
+  (if filesets
+      (append args (cons "--" filesets))
+    args))
+
+(defclass majutsu-repository-transient-prefix (majutsu-jj-transient-prefix)
   ((repo-namespace :initarg :repo-namespace :initform nil)
    (repo-key :initarg :repo-key :initform nil)
    (repo-filter :initarg :repo-filter :initform nil))
@@ -267,75 +349,14 @@ global session value, global saved value, and finally DEFAULT-PROPERTY on MODE."
     (transient--history-push obj)
     (message "Saved %s arguments as repository defaults" key)))
 
-(defun majutsu-transient-save-repository-defaults ()
+(transient-define-suffix majutsu-transient-save-repository-defaults ()
   "Save current transient arguments as defaults for this jj repository."
+  :transient t
+  :advice* #'majutsu--transient-with-selection-buffer
   (interactive)
   (if (and transient--prefix (eieio-object-p transient--prefix))
       (majutsu-transient--save-repository-defaults transient--prefix)
     (user-error "Not in a transient")))
-
-;;; Shared Transients
-
-(defun majutsu-transient-original-buffer ()
-  "Return the transient's original buffer when it is live."
-  (and (boundp 'transient--original-buffer)
-       (buffer-live-p transient--original-buffer)
-       transient--original-buffer))
-
-(defun majutsu-transient-default-revset ()
-  "Return the default revset for transient revset readers."
-  (with-current-buffer (or (majutsu-transient-original-buffer)
-                           (current-buffer))
-    (or (magit-section-value-if 'jj-commit) "@")))
-
-(defun majutsu-transient-prefix-command ()
-  "Return the current transient prefix command."
-  (oref (transient-prefix-object) command))
-
-(defun majutsu-transient-jj-command-args ()
-  "Return jj subcommand args for the active revset transient."
-  (pcase (majutsu-transient-prefix-command)
-    ('majutsu-absorb '("absorb"))
-    ('majutsu-diff '("diff"))
-    ('majutsu-ediff '("diff"))
-    ('majutsu-duplicate '("duplicate"))
-    ('majutsu-new '("new"))
-    ('majutsu-rebase '("rebase"))
-    ('majutsu-restore '("restore"))
-    ('majutsu-revert '("revert"))
-    ('majutsu-simplify-parents-transient '("simplify-parents"))
-    ('majutsu-split '("split"))
-    ('majutsu-squash '("squash"))))
-
-(defun majutsu-transient-jj-option-arg ()
-  "Return jj option arg for the active revset infix command."
-  (string-remove-suffix "=" (oref (transient-suffix-object) argument)))
-
-(defun majutsu-transient-revset-completion-args ()
-  "Return jj native completion context for the active revset reader."
-  (when-let* ((command (majutsu-transient-jj-command-args))
-              (option (majutsu-transient-jj-option-arg)))
-    (append command (list option))))
-
-(defun majutsu-transient-expression-revset-p ()
-  "Return non-nil if the active transient argument accepts a revset expression."
-  (member (majutsu-transient-jj-option-arg)
-          '("-r" "--revisions" "--revision" "--source" "--branch")))
-
-(defun majutsu-transient-read-revset (prompt initial-input _history)
-  "Read a revset value for transient infix options."
-  (unless current-prefix-arg
-    (let ((default (or initial-input (majutsu-transient-default-revset)))
-          (completion-args (majutsu-transient-revset-completion-args)))
-      (if (majutsu-transient-expression-revset-p)
-          (majutsu-read-revset prompt default completion-args)
-        (majutsu-read-single-revset prompt default completion-args)))))
-
-(transient-define-argument majutsu-transient-arg-ignore-immutable ()
-  :description "Ignore immutable"
-  :class 'transient-switch
-  :shortarg "-I"
-  :argument "--ignore-immutable")
 
 (defgroup majutsu-modes nil
   "Modes used or provided by Majutsu."

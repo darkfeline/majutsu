@@ -17,10 +17,14 @@
 ;;; Code:
 
 (require 'majutsu)
+(require 'majutsu-gerrit)
 (require 'majutsu-remote)
 
+(require 'crm)
 (require 'seq)
 (require 'subr-x)
+
+(autoload 'majutsu-gerrit-upload-transient "majutsu-gerrit-upload" nil t)
 
 (declare-function majutsu-repository-transient-prefix "majutsu-core")
 (declare-function majutsu-transient-read-remote-patterns "majutsu-remote")
@@ -58,17 +62,16 @@
 
 (defun majutsu-git--expand-option-arg (arg prefix)
   "If ARG begins with PREFIX, expand the file name part."
-  (if (and (stringp arg) (string-prefix-p prefix arg))
+  (if-let* ((value (transient-arg-value prefix (list arg))))
       (concat prefix
               (majutsu-convert-filename-for-jj
-               (expand-file-name (substring arg (length prefix)))))
+               (expand-file-name value)))
     arg))
 
 (defun majutsu-git--expand-url-option-arg (arg prefix)
   "If ARG begins with PREFIX, convert its URL/path value for jj."
-  (if (and (stringp arg) (string-prefix-p prefix arg))
-      (concat prefix (majutsu-git--url-or-path-arg
-                      (substring arg (length prefix))))
+  (if-let* ((value (transient-arg-value prefix (list arg))))
+      (concat prefix (majutsu-git--url-or-path-arg value))
     arg))
 
 (defun majutsu-git--expand-remote-url-arg (arg)
@@ -102,6 +105,10 @@
   (let* ((raw (string-trim (substring-no-properties line)))
          (token (car (split-string raw "[ \t]+" t))))
     token))
+
+(defvar-keymap majutsu-git-remote-section-map
+  :doc "Keymap for `jj-git-remote' sections."
+  "<remap> <majutsu-delete-thing>" #'majutsu-git-remote-remove)
 
 (defun majutsu-git--wash-remote-list (_args)
   "Wash `jj git remote list' output into remote sections."
@@ -156,11 +163,16 @@
     (when (zerop exit)
       (message "Added remote %s" remote))))
 
-(defun majutsu-git-remote-remove ()
+(defun majutsu-git-remote-remove (remote)
   "Remove a Git remote and forget its bookmarks."
-  (interactive)
-  (let* ((remote (majutsu-read-remote-name "Remove remote" t))
-         (cmd-args (list "remote" "remove" remote))
+  (interactive
+   (let ((remote (majutsu-read-remote-name "Remove remote" t)))
+     (unless (majutsu-confirm
+              'git-remote-remove
+              (format "Remove Git remote %s and forget its bookmarks? " remote))
+       (user-error "Remove canceled"))
+     (list remote)))
+  (let* ((cmd-args (list "remote" "remove" remote))
          (exit (majutsu-run-jj "git" cmd-args)))
     (when (zerop exit)
       (message "Removed remote %s" remote))))
@@ -178,12 +190,10 @@
 (defun majutsu-git-remote-set-url (args)
   "Set URL of a Git remote."
   (interactive (list (transient-args 'majutsu-git-remote-set-url-transient)))
-  (let* ((remote (cl-loop for arg in args
-                          when (string-prefix-p "--remote=" arg)
-                          return (substring arg 9)))
-         (args (cl-loop for arg in args
-                        unless (string-prefix-p "--remote=" arg)
-                        collect arg)))
+  (let* ((remote (transient-arg-value "--remote=" args))
+         (args (seq-remove (lambda (arg)
+                             (transient-arg-value "--remote=" (list arg)))
+                           args)))
     (unless remote
       (user-error "Remote is required"))
     (let* ((args (mapcar #'majutsu-git--expand-remote-url-arg args))
@@ -246,13 +256,16 @@ Prompts for SOURCE and optional DEST; uses ARGS."
       (kill-new dir)
       (message "Git root: %s (copied)" dir))))
 
-(defun majutsu-git-push--read-revset (prompt initial-input _history)
+(defun majutsu-git-push--read-revset (prompt initial-input history)
   "Read revset for `jj git push --revision='."
-  (majutsu-read-revset prompt initial-input '("git" "push" "-r")))
+  (when-let* ((value (majutsu-read-optional-revset
+                      prompt nil initial-input history '("git" "push" "-r"))))
+    (split-string value crm-separator t)))
 
-(defun majutsu-git-push--read-change (prompt initial-input _history)
+(defun majutsu-git-push--read-change (prompt initial-input history)
   "Read change id for `jj git push --change='."
-  (majutsu-read-single-revset prompt initial-input '("git" "push" "-c")))
+  (majutsu-read-optional-single-revset
+   prompt nil initial-input history '("git" "push" "-c")))
 
 (transient-define-argument majutsu-git-push:--revision ()
   :description "Revisions"
@@ -327,6 +340,14 @@ Prompts for SOURCE and optional DEST; uses ARGS."
   :multi-value 'repeat
   :reader #'majutsu-read-bookmark-patterns)
 
+(transient-define-argument majutsu-git:--tag ()
+  :description "Tag"
+  :class 'transient-option
+  :key "-T"
+  :argument "--tag="
+  :multi-value 'repeat
+  :reader #'majutsu-read-tag-patterns)
+
 (transient-define-argument majutsu-git-remote-add:--push-url ()
   :description "Push URL"
   :class 'transient-option
@@ -362,7 +383,7 @@ Prompts for SOURCE and optional DEST; uses ARGS."
 (defun majutsu-git-push--repo-args (args)
   "Keep only stable `jj git push' ARGS for repository defaults."
   (seq-filter (lambda (arg)
-                (or (string-prefix-p "--remote=" arg)
+                (or (transient-arg-value "--remote=" (list arg))
                     (member arg '("--all" "--tracked" "--deleted"
                                   "--allow-empty-description" "--allow-private"))))
               args))
@@ -370,7 +391,7 @@ Prompts for SOURCE and optional DEST; uses ARGS."
 (defun majutsu-git-fetch--repo-args (args)
   "Keep only stable `jj git fetch' ARGS for repository defaults."
   (seq-filter (lambda (arg)
-                (or (string-prefix-p "--remote=" arg)
+                (or (transient-arg-value "--remote=" (list arg))
                     (member arg '("--tracked" "--all-remotes"))))
               args))
 
@@ -381,11 +402,11 @@ Prompts for SOURCE and optional DEST; uses ARGS."
   "Top-level transient for jj git operations."
   :man-page "jj-git"
   :transient-non-suffix t
-  [:description
-   "JJ Git"
-   ["Sync"
+  :description "JJ Git"
+  [["Sync"
     ("p" "Push" majutsu-git-push-transient)
     ("f" "Fetch" majutsu-git-fetch-transient)
+    ("u" "Gerrit upload" majutsu-gerrit-upload-transient)
     ("e" "Export" majutsu-git-export)
     ("m" "Import" majutsu-git-import)]
    ["Remotes"
@@ -402,12 +423,12 @@ Prompts for SOURCE and optional DEST; uses ARGS."
   :repo-namespace 'majutsu-git
   :repo-key 'majutsu-git-push
   :repo-filter #'majutsu-git-push--repo-args
-  [:description
-   "JJ Git Push"
-   ["Arguments"
+  :description "JJ Git Push"
+  [["Arguments"
     (majutsu-git-push:--remote)
     (majutsu-git:--bookmark)
-    ("-a" "All bookmarks" "--all")
+    (majutsu-git:--tag)
+    ("-a" "All bookmarks and tags" "--all")
     ("-t" "Tracked only" "--tracked")
     ("-D" "Deleted" "--deleted")
     ("-E" "Allow empty desc" "--allow-empty-description")
@@ -418,8 +439,7 @@ Prompts for SOURCE and optional DEST; uses ARGS."
     (majutsu-git-push:--option)
     ("-y" "Dry run" "--dry-run")]
    [("p" "Push" majutsu-git-push)
-    ("W" "Save repo defaults" majutsu-transient-save-repository-defaults
-     :transient t)]])
+    ("W" "Save repo defaults" majutsu-transient-save-repository-defaults)]])
 
 (transient-define-prefix majutsu-git-fetch-transient ()
   "Transient for jj git fetch."
@@ -428,23 +448,21 @@ Prompts for SOURCE and optional DEST; uses ARGS."
   :repo-namespace 'majutsu-git
   :repo-key 'majutsu-git-fetch
   :repo-filter #'majutsu-git-fetch--repo-args
-  [:description
-   "JJ Git Fetch"
-   ["Arguments"
+  :description "JJ Git Fetch"
+  [["Arguments"
     (majutsu-git-fetch:--remote)
     (majutsu-git:--branch)
+    (majutsu-git:--tag)
     ("-t" "Tracked only" "--tracked")
     ("-A" "All remotes" "--all-remotes")]
    [("f" "Fetch" majutsu-git-fetch)
-    ("W" "Save repo defaults" majutsu-transient-save-repository-defaults
-     :transient t)]])
+    ("W" "Save repo defaults" majutsu-transient-save-repository-defaults)]])
 
 (transient-define-prefix majutsu-git-remote-add-transient ()
   "Transient for adding a Git remote."
   :man-page "jj-git-remote-add"
-  [:description
-   "JJ Git Remote Add"
-   ["Arguments"
+  :description "JJ Git Remote Add"
+  [["Arguments"
     ("-T" "Fetch tags" "--fetch-tags="
      :choices ("all" "included" "none"))
     (majutsu-git-remote-add:--push-url)]
@@ -453,9 +471,8 @@ Prompts for SOURCE and optional DEST; uses ARGS."
 (transient-define-prefix majutsu-git-remote-set-url-transient ()
   "Transient for setting Git remote URLs."
   :man-page "jj-git-remote-set-url"
-  [:description
-   "JJ Git Remote Set URL"
-   ["Arguments"
+  :description "JJ Git Remote Set URL"
+  [["Arguments"
     (majutsu-git-remote-set-url:--remote)
     (majutsu-git-remote-set-url:--fetch)
     (majutsu-git-remote-set-url:--push)]
@@ -464,9 +481,8 @@ Prompts for SOURCE and optional DEST; uses ARGS."
 (transient-define-prefix majutsu-git-remote-transient ()
   "Transient for managing Git remotes."
   :man-page "jj-git-remote"
-  [:description
-   "JJ Git Remote"
-   ["Actions"
+  :description "JJ Git Remote"
+  [["Actions"
     ("l" "List" majutsu-git-remote-list)
     ("a" "Add" majutsu-git-remote-add-transient)
     ("d" "Remove" majutsu-git-remote-remove)
@@ -476,9 +492,8 @@ Prompts for SOURCE and optional DEST; uses ARGS."
 (transient-define-prefix majutsu-git-clone-transient ()
   "Transient for jj git clone."
   :man-page "jj-git-clone"
-  [:description
-   "JJ Git Clone"
-   ["Arguments"
+  :description "JJ Git Clone"
+  [["Arguments"
     (majutsu-git-clone:--remote)
     ("-C" "Colocate" "--colocate")
     ("-x" "No colocate" "--no-colocate")
@@ -490,9 +505,8 @@ Prompts for SOURCE and optional DEST; uses ARGS."
 (transient-define-prefix majutsu-git-init-transient ()
   "Transient for jj git init."
   :man-page "jj-git-init"
-  [:description
-   "JJ Git Init"
-   ["Arguments"
+  :description "JJ Git Init"
+  [["Arguments"
     ("-C" "Colocate" "--colocate")
     ("-x" "No colocate" "--no-colocate")
     ("-g" "Use existing git repo" "--git-repo=")]

@@ -30,10 +30,11 @@
 (require 'with-editor)
 (require 'majutsu-base)
 (require 'majutsu-completion)
+(require 'majutsu-template)
 
-(eval-when-compile (require 'majutsu-template))
+(autoload 'majutsu-process-jj "majutsu-process" nil nil)
 
-(autoload 'majutsu-process-file "majutsu-process" nil nil)
+(defvar corfu-margin-formatters)
 
 ;;; Options
 
@@ -170,6 +171,18 @@ remote prefix from DIRECTORY so the result remains remote."
 (defvar majutsu-read-revset-history nil
   "Minibuffer history for `majutsu-read-revset'.")
 
+(defvar majutsu-jj--revset-completion-args nil
+  "Dynamic jj command context for revset minibuffer completion.")
+
+(defvar majutsu-read-revset-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "TAB") #'majutsu-jj-revset-complete)
+    (define-key map (kbd "<tab>") #'majutsu-jj-revset-complete)
+    (define-key map [remap completion-at-point]
+                #'majutsu-jj-revset-complete)
+    (make-composed-keymap map minibuffer-local-map))
+  "Keymap used while reading revset expressions.")
+
 (defun majutsu-jj--safe-lines (&rest args)
   "Return `majutsu-jj-lines' for ARGS, or nil on command failure."
   (condition-case nil
@@ -192,75 +205,23 @@ Each returned item is a string or (CANDIDATE . HELP)."
   (condition-case nil
       (with-temp-buffer
         (let* ((process-environment (cons "COMPLETE=fish" process-environment))
-               (exit (apply #'majutsu-process-file
-                            (majutsu-jj--executable)
-                            nil t nil
-                            (append '("--" "jj") args))))
+               (exit (majutsu-process-jj t "--" "jj" args)))
           (when (zerop exit)
             (delq nil
                   (mapcar #'majutsu-jj--parse-completion-line
                           (split-string (buffer-string) "\n" t))))))
     (error nil)))
 
-(defun majutsu-jj--completion-revision-kind-label (kind)
-  "Return display label for revision completion KIND."
-  (pcase kind
-    ('bookmark "bookmark")
-    ('remote-bookmark "remote bookmark")
-    ('tag "tag")
-    ('workspace "workspace")
-    ('change-id "change")
-    ('revset-alias "alias")
-    ((pred stringp) kind)
-    (_ nil)))
-
-(defun majutsu-jj--completion-revision-sources-label (entry)
-  "Return source label string for revision completion ENTRY."
-  (when-let* ((sources (plist-get entry :sources)))
-    (let* ((labels (delq nil (mapcar #'majutsu-jj--completion-revision-kind-label
-                                     sources)))
-           (kind (majutsu-jj--completion-revision-kind-label
-                  (plist-get entry :kind))))
-      (unless (or (null labels)
-                  (and (= (length labels) 1)
-                       (equal (car labels) kind)))
-        (string-join labels ",")))))
-
-(defun majutsu-jj--completion-revision-suffix (entry)
-  "Return aligned revision suffix for completion ENTRY."
-  (majutsu-completion-annotation
-   (majutsu-completion-column
-    (or (majutsu-jj--completion-revision-kind-label (plist-get entry :kind))
-        "revset")
-    15 'majutsu-completion-key)
-   (majutsu-completion-column
-    (majutsu-jj--completion-revision-sources-label entry)
-    16 'majutsu-completion-type)
-   (majutsu-completion-column
-    (plist-get entry :tag)
-    24 'majutsu-completion-documentation)
-   (majutsu-completion-column
-    (plist-get entry :id)
-    14 'majutsu-completion-number)
-   (majutsu-completion-field
-    (plist-get entry :help)
-    'majutsu-completion-documentation)))
-
-(defun majutsu-jj--completion-suffix (category entries annotations candidate)
+(defun majutsu-jj--completion-suffix (annotations candidate)
   "Return completion suffix for CANDIDATE in CATEGORY."
-  (or (and (eq category 'majutsu-revision)
-           (when-let* ((entry (gethash candidate entries)))
-             (majutsu-jj--completion-revision-suffix entry)))
-      (majutsu-completion-string-suffix (gethash candidate annotations))))
+  (majutsu-completion-string-suffix (gethash candidate annotations)))
 
-(defun majutsu-jj--completion-suffix-function (category entries annotations)
+(defun majutsu-jj--completion-suffix-function (annotations)
   "Return candidate suffix function for completion CATEGORY.
 ENTRIES and ANNOTATIONS are candidate-indexed hash tables."
-  (when (or (and (eq category 'majutsu-revision)
-                 (> (hash-table-count entries) 0))
-            (majutsu-completion-annotation-suffix-function annotations))
+  (when (majutsu-completion-annotation-suffix-function annotations)
     (lambda (candidate)
-      (majutsu-jj--completion-suffix category entries annotations candidate))))
+      (majutsu-jj--completion-suffix annotations candidate))))
 
 (defun majutsu-jj--completion-payload (args &optional category)
   "Return jj native completion payload for ARGS.
@@ -268,7 +229,6 @@ ARGS are command-line arguments after the leading jj executable name."
   (let* ((category (or category 'majutsu-revision))
          (items (majutsu-jj-completion-items args))
          (annotations (make-hash-table :test #'equal))
-         (entries (make-hash-table :test #'equal))
          candidates)
     (dolist (item items)
       (let ((candidate (if (consp item) (car item) item))
@@ -281,7 +241,7 @@ ARGS are command-line arguments after the leading jj executable name."
           :candidates (nreverse candidates)
           :annotations annotations
           :annotation-suffix-function
-          (majutsu-jj--completion-suffix-function category entries annotations))))
+          (majutsu-jj--completion-suffix-function annotations))))
 
 (defun majutsu-jj--completion-table (args &optional category)
   "Return a dynamic Emacs completion table using jj native completion.
@@ -292,7 +252,6 @@ like `|' or `..'.  CATEGORY, when non-nil, is exposed in completion
 metadata."
   (let* ((payload-cache (make-hash-table :test #'equal))
          (annotations (make-hash-table :test #'equal))
-         (entries (make-hash-table :test #'equal))
          (metadata-category (or category 'majutsu-revision))
          (metadata
           (majutsu-completion-payload-metadata
@@ -305,7 +264,7 @@ metadata."
                        (concat " " annotation))))
                  :annotation-suffix-function
                  (apply-partially #'majutsu-jj--completion-suffix
-                                  metadata-category entries annotations))
+                                  annotations))
            metadata-category)))
     (cl-labels
         ((payload-for
@@ -319,10 +278,6 @@ metadata."
                    (maphash (lambda (candidate annotation)
                               (puthash candidate annotation annotations))
                             payload-annotations))
-                 (when-let* ((payload-entries (plist-get payload :entries)))
-                   (maphash (lambda (candidate entry)
-                              (puthash candidate entry entries))
-                            payload-entries))
                  payload))))
       (completion-table-with-metadata
        (lambda (string predicate action)
@@ -363,19 +318,49 @@ Candidates are repository references: other workspaces' working-copy
 refs (`<workspace>@'), bookmarks, and tags."
   (plist-get (majutsu-jj-revset-candidate-data) :candidates))
 
-(defun majutsu-jj--revset-completion-table ()
-  "Return a completion table for revset input."
-  (majutsu-completion-payload-table
-   (majutsu-jj-revset-candidate-data)
-   'majutsu-revision))
+(defun majutsu-jj--revset-minibuffer-input ()
+  "Return revset minibuffer contents before point."
+  (buffer-substring-no-properties (minibuffer-prompt-end) (point)))
 
-(defun majutsu-read-single-revset (prompt &optional default completion-args history)
+(defun majutsu-jj--revset-completion-payload (input)
+  "Return completion payload for revset INPUT."
+  (if majutsu-jj--revset-completion-args
+      (majutsu-jj--completion-payload
+       (append majutsu-jj--revset-completion-args (list input))
+       'majutsu-revision)
+    (majutsu-jj-revset-candidate-data)))
+
+(defun majutsu-jj-revset-completion-at-point ()
+  "Return completion data for the revset expression at point."
+  (let* ((input (majutsu-jj--revset-minibuffer-input))
+         (payload (majutsu-jj--revset-completion-payload input))
+         (annotations (plist-get payload :annotations))
+         (table (majutsu-completion-payload-table payload 'majutsu-revision)))
+    (list (minibuffer-prompt-end) (point) table
+          :category 'majutsu-revision
+          :annotation-function (lambda (candidate)
+                                 (and (hash-table-p annotations)
+                                      (gethash candidate annotations))))))
+
+(defun majutsu-jj-revset-complete ()
+  "Complete the revset expression at point using jj's native completer."
+  (interactive)
+  (unless (completion-at-point)
+    (minibuffer-message "No jj revset completions")))
+
+(defun majutsu-jj--revset-minibuffer-setup ()
+  "Install revset completion-at-point for the current minibuffer."
+  (setq-local completion-at-point-functions
+              '(majutsu-jj-revset-completion-at-point)))
+
+(defun majutsu-read-single-revset (prompt &optional default completion-args history initial-input)
   "Prompt user with PROMPT to read a single revision selector.
 
 Unlike `majutsu-read-revset', this reader is intended for arguments such as
 `--from' and `--to' which accept one revision selector rather than a full
 revset expression.  When COMPLETION-ARGS is non-nil, use jj's native completer
-in that command context.  HISTORY defaults to `majutsu-read-revset-history'."
+in that command context.  HISTORY defaults to `majutsu-read-revset-history'.
+INITIAL-INPUT, when non-nil, is inserted into the minibuffer."
   (let* ((default (or default
                       (majutsu-thing-at-point 'jj-revision t)
                       (majutsu-revision-at-point)
@@ -387,57 +372,81 @@ in that command context.  HISTORY defaults to `majutsu-read-revset-history'."
                    (majutsu-jj-revset-candidate-data)
                    'majutsu-revision))))
     (let ((value (completing-read (format-prompt prompt default)
-                                  table nil nil nil
+                                  table nil nil initial-input
                                   (or history 'majutsu-read-revset-history)
                                   default)))
       (if (string-empty-p value)
           (user-error "Need non-empty input")
         value))))
 
-(defun majutsu-read-revset (prompt &optional default completion-args)
-  "Prompt user with PROMPT to read a revision set string.
-Completion candidates include workspaces, bookmarks, and tags, while
-still allowing free-form revset expressions.
+(defun majutsu-read-optional-single-revset (prompt &optional default initial-input history completion-args)
+  "Prompt user with PROMPT to read an optional single revision selector.
 
-When COMPLETION-ARGS is non-nil, use jj's native completer in that
-command context.  COMPLETION-ARGS are command-line arguments before the
-revset value being read."
-  (let* ((default (or default
-                      (majutsu-thing-at-point 'jj-revision t)
-                      (majutsu-revision-at-point)
-                      "@"))
-         (table (if completion-args
-                    (majutsu-jj--completion-table completion-args
-                                                  'majutsu-revision)
-                  (majutsu-jj--revset-completion-table)))
-         (value (completing-read (format-prompt prompt default)
-                                 table nil nil nil
-                                 'majutsu-read-revset-history
-                                 default)))
-    (cond
-     ((not (string-empty-p value)) value)
-     ((and default (not (string-empty-p default))) default)
-     (t (user-error "Need non-empty input")))))
-
-(defun majutsu-read-optional-revset (prompt &optional default initial-input history completion-args)
-  "Prompt user with PROMPT to read an optional revset string.
-
-Completion candidates include workspaces, bookmarks, and tags.  Empty
-input returns nil instead of signaling an error.  DEFAULT is shown in
-`format-prompt' when non-nil, and INITIAL-INPUT is inserted into the
-minibuffer when non-nil.  HISTORY defaults to
-`majutsu-read-revset-history'.  When COMPLETION-ARGS is non-nil, use
-jj's native completer in that command context."
+When COMPLETION-ARGS is nil, fallback candidates include workspaces,
+bookmarks, and tags.  When COMPLETION-ARGS is non-nil, use jj's native
+completer in that command context.  Empty input returns nil instead of
+signaling an error.  DEFAULT is shown in `format-prompt' when non-nil,
+and INITIAL-INPUT is inserted into the minibuffer when non-nil.  HISTORY
+defaults to `majutsu-read-revset-history'."
   (let* ((table (if completion-args
                     (majutsu-jj--completion-table completion-args
                                                   'majutsu-revision)
-                  (majutsu-jj--revset-completion-table)))
+                  (majutsu-completion-payload-table
+                   (majutsu-jj-revset-candidate-data)
+                   'majutsu-revision)))
          (value (completing-read (format-prompt prompt default)
                                  table nil nil initial-input
                                  (or history 'majutsu-read-revset-history)
                                  default)))
     (unless (string-empty-p value)
       value)))
+
+(defun majutsu-read-revset (prompt &optional default completion-args)
+  "Prompt user with PROMPT to read a revision set string.
+Free-form revset expressions are allowed.
+
+When COMPLETION-ARGS is nil, fallback candidates include workspaces,
+bookmarks, and tags.  When COMPLETION-ARGS is non-nil, use jj's native
+completer in that command context.  COMPLETION-ARGS are command-line
+arguments before the revset value being read."
+  (let* ((default (or default
+                      (majutsu-thing-at-point 'jj-revision t)
+                      (majutsu-revision-at-point)
+                      "@"))
+         (majutsu-jj--revset-completion-args completion-args))
+    (let ((value (minibuffer-with-setup-hook
+                     #'majutsu-jj--revset-minibuffer-setup
+                   (read-from-minibuffer (format-prompt prompt default)
+                                         nil
+                                         majutsu-read-revset-map
+                                         nil
+                                         'majutsu-read-revset-history
+                                         default))))
+      (cond
+       ((not (string-empty-p value)) value)
+       ((and default (not (string-empty-p default))) default)
+       (t (user-error "Need non-empty input"))))))
+
+(defun majutsu-read-optional-revset (prompt &optional default initial-input history completion-args)
+  "Prompt user with PROMPT to read an optional revset string.
+
+When COMPLETION-ARGS is nil, fallback candidates include workspaces,
+bookmarks, and tags.  When COMPLETION-ARGS is non-nil, use jj's native
+completer in that command context.  Empty input returns nil instead of
+signaling an error.  DEFAULT is shown in `format-prompt' when non-nil,
+and INITIAL-INPUT is inserted into the minibuffer when non-nil.  HISTORY
+defaults to `majutsu-read-revset-history'."
+  (let ((majutsu-jj--revset-completion-args completion-args))
+    (let ((value (minibuffer-with-setup-hook
+                     #'majutsu-jj--revset-minibuffer-setup
+                   (read-from-minibuffer (format-prompt prompt default)
+                                         initial-input
+                                         majutsu-read-revset-map
+                                         nil
+                                         (or history 'majutsu-read-revset-history)
+                                         default))))
+      (unless (string-empty-p value)
+        value))))
 
 (defun majutsu-jj--parse-diff-range (range)
   "Parse RANGE into (from . to) cons.
@@ -458,7 +467,7 @@ RANGE is a list like (\"--revisions=xxx\") or (\"--from=xxx\" \"--to=xxx\")."
        (revisions (cons (concat revisions "-") revisions))
        ((and from to) (cons from to))
        (from (cons from "@"))
-       (to (cons "@-" to))
+       (to (cons "@" to))
        (t (cons "@-" "@"))))))
 
 (defun majutsu-jj-read-diff-file (from to)
@@ -569,7 +578,8 @@ without changing call sites."
   (magit-section-case
     (jj-bookmark (oref it value))
     (jj-tag (oref it value))
-    (jj-commit (oref it value))))
+    (jj-commit (oref it value))
+    (jj-evolog-entry (oref it value))))
 
 (defun majutsu--buffer-revision-at-point ()
   "Return the revision implied by the surrounding Majutsu buffer."
@@ -705,15 +715,14 @@ This runs `jj workspace root' and returns a directory name (with a
 trailing slash) or nil if not inside a JJ workspace."
   (majutsu--with-safe-default-directory directory
     (majutsu--with-no-color
-      (let* ((args (majutsu-process-jj-arguments '("workspace" "root"))))
-        (with-temp-buffer
-          (let ((coding-system-for-read 'utf-8-unix)
-                (coding-system-for-write 'utf-8-unix)
-                (exit (apply #'majutsu-process-file (majutsu-jj--executable) nil t nil args)))
-            (when (zerop exit)
-              (let ((out (string-trim (buffer-string))))
-                (unless (string-empty-p out)
-                  (majutsu-jj-expand-directory-from-jj out default-directory))))))))))
+      (with-temp-buffer
+        (let ((coding-system-for-read 'utf-8-unix)
+              (coding-system-for-write 'utf-8-unix)
+              (exit (majutsu-process-jj t "workspace" "root")))
+          (when (zerop exit)
+            (let ((out (string-trim (buffer-string))))
+              (unless (string-empty-p out)
+                (majutsu-jj-expand-directory-from-jj out default-directory)))))))))
 
 (defun majutsu--toplevel-safe (&optional directory)
   "Return the workspace root for DIRECTORY or signal an error."
@@ -737,8 +746,7 @@ to do the following.
 
 * Flatten ARGS, removing nil arguments.
 * Prepend `majutsu-jj-global-arguments' to ARGS."
-  (setq args (seq-remove #'null (flatten-tree args)))
-  (append (seq-remove #'null majutsu-jj-global-arguments) args))
+  (append majutsu-jj-global-arguments (flatten-tree args)))
 
 (defun majutsu--jj-insert (return-error &rest args)
   "Run jj with ARGS and insert output at point.
@@ -750,14 +758,13 @@ exit code if there is no error output.  When RETURN-ERROR is
 
 This is the low-level worker for `majutsu-jj-insert' and similar
 functions."
-  (setq args (majutsu-process-jj-arguments args))
+  (setq args (flatten-tree args))
   (let* ((start-time (current-time))
          (err-file (and return-error
                         (make-nearby-temp-file "majutsu-jj-err")))
          exit-code)
     (majutsu--debug "Running command: %s %s" (majutsu-jj--executable) (string-join args " "))
-    (setq exit-code (apply #'majutsu-process-file (majutsu-jj--executable) nil
-                           (list t err-file) nil args))
+    (setq exit-code (majutsu-process-jj (list t err-file) args))
     (majutsu--debug "Command completed in %.3f seconds, exit code: %d"
                     (float-time (time-subtract (current-time) start-time))
                     exit-code)
@@ -791,6 +798,13 @@ return nil or partial output depending on what was produced."
       (apply #'majutsu-jj-insert args)
       (split-string (buffer-string) "\n" t))))
 
+(defun majutsu-jj-buffer-string (&rest args)
+  "Run jj with ARGS and return the full plain-text output string."
+  (majutsu--with-no-color
+    (with-temp-buffer
+      (apply #'majutsu-jj-insert args)
+      (buffer-string))))
+
 (defun majutsu-jj-items (&rest args)
   "Run jj with ARGS and return output split by null bytes.
 
@@ -801,6 +815,43 @@ Empty items are omitted from the result."
     (with-temp-buffer
       (apply #'majutsu-jj-insert args)
       (split-string (buffer-string) "\0" t))))
+
+(defconst majutsu-jj--conflicted-file-field-separator (string 31)
+  "Separator inserted between conflicted-file machine fields.")
+
+(defconst majutsu-jj--conflicted-files-template
+  (majutsu-tpl
+   [:if [:conflict]
+       [:concat [:conflict_side_count] "\x1f" [:path] "\0"]]
+   'TreeEntry)
+  "Template used to collect conflicted files with their side counts.")
+
+(defun majutsu-jj--parse-conflicted-file-record (record)
+  "Parse one conflicted-file machine RECORD into a plist."
+  (let* ((fields (majutsu--split-fields
+                  (or record "") majutsu-jj--conflicted-file-field-separator 2))
+         (sides (string-to-number (or (nth 0 fields) "")))
+         (path (nth 1 fields)))
+    (when (and (stringp path)
+               (not (string-empty-p path))
+               (> sides 0))
+      (list :path path :sides sides))))
+
+(defun majutsu-jj-conflicted-files (&optional rev filesets)
+  "Return conflicted file entries at REV using `jj file list -T'.
+REV defaults to \"@\".  FILESETS, when non-nil, is a string or list of jj
+fileset expressions used to restrict the query.  Each returned entry is a
+plist with `:path' and `:sides'."
+  (let* ((filesets (cond
+                    ((null filesets) nil)
+                    ((listp filesets) filesets)
+                    (t (list filesets))))
+         (args (append (list "file" "list" "-r" (or rev "@")
+                             "-T" majutsu-jj--conflicted-files-template)
+                       (and filesets (cons "--" filesets)))))
+    (delq nil
+          (mapcar #'majutsu-jj--parse-conflicted-file-record
+                  (apply #'majutsu-jj-items args)))))
 
 (defun majutsu-jj-string (&rest args)
   "Run jj command with ARGS and return the first line of output.
@@ -840,55 +891,91 @@ newline, return an empty string.  This function aligns with
   "Return S as a jj fileset string literal."
   (format "file:\"%s\"" (majutsu-jj--escape-fileset-string s)))
 
+(defun majutsu-jj--insert-failure-output (args exit error-text)
+  "Insert a failure summary for ARGS, EXIT, and cleaned ERROR-TEXT."
+  (insert (propertize (format "jj %s failed (exit %s)\n"
+                              (string-join args " ") exit)
+                      'font-lock-face 'error))
+  (when error-text
+    (insert error-text))
+  (unless (bolp)
+    (insert "\n")))
+
 (defun majutsu-jj-wash (washer keep-error &rest args)
   "Run jj with ARGS, insert output at point, then call WASHER.
 KEEP-ERROR matches `magit--git-wash': nil drops stderr on error,
-`wash-anyway' keeps output even on non-zero exit, anything else keeps the
-error text.  Output is optionally colorized based on
-`majutsu-process-apply-ansi-colors'."
+`wash-anyway' washes stdout even on non-zero exit and then appends stderr,
+and anything else keeps the error text without washing stdout.  Output is
+optionally colorized based on `majutsu-process-apply-ansi-colors'."
   (declare (indent 2))
-  (setq args (majutsu-process-jj-arguments args))
+  (setq args (flatten-tree args))
   (let* ((beg (point))
-         (exit (apply #'majutsu-process-file (majutsu-jj--executable) nil t nil args)))
-    (when (and (bound-and-true-p majutsu-process-apply-ansi-colors)
-               (> (point) beg))
-      ;; Use text-properties instead of overlays so that subsequent
-      ;; washing/parsing that uses `buffer-substring' preserves faces.
-      (let ((ansi-color-apply-face-function #'ansi-color-apply-text-property-face))
-        (ansi-color-apply-on-region beg (point))))
-    (cond
-     ;; Command produced no output.
-     ((= (point) beg)
-      (if (= exit 0)
-          (magit-cancel-section)
-        (insert (propertize (format "jj %s failed (exit %s)\n"
-                                    (string-join args " ") exit)
-                            'font-lock-face 'error))
-        (unless (bolp)
-          (insert "\n"))))
-     ;; Failure path (unless we explicitly wash anyway).
-     ((and (not (eq keep-error 'wash-anyway))
-           (not (= exit 0)))
-      (goto-char beg)
-      (insert (propertize (format "jj %s failed (exit %s)\n"
-                                  (string-join args " ") exit)
-                          'font-lock-face 'error))
-      (unless (bolp)
-        (insert "\n")))
-     ;; Success (or wash anyway).
-     (t
-      (unless (bolp)
-        (insert "\n"))
-      (when (or (= exit 0)
-                (eq keep-error 'wash-anyway))
-        (save-restriction
-          (narrow-to-region beg (point))
-          (goto-char beg)
-          (funcall washer args))
-        (when (or (= (point) beg)
-                  (= (point) (1+ beg)))
-          (magit-cancel-section)))))
-    exit))
+         (err-file (make-nearby-temp-file "majutsu-jj-err")))
+    (unwind-protect
+        (let* ((exit
+                ;; jj log's structured row protocol is temporarily inserted
+                ;; as raw subprocess output.  Do not let it be redisplayed
+                ;; before the washer replaces it with sections.
+                (let ((inhibit-redisplay t))
+                  (majutsu-process-jj (list t err-file) args)))
+               (error-text
+                (when (and keep-error (not (= exit 0)))
+                  (let ((text
+                         (ansi-color-filter-apply
+                          (with-temp-buffer
+                            (insert-file-contents err-file)
+                            (buffer-string)))))
+                    (unless (string-empty-p text)
+                      text)))))
+          (when (and (bound-and-true-p majutsu-process-apply-ansi-colors)
+                     (> (point) beg))
+            ;; Use text-properties instead of overlays so that subsequent
+            ;; washing/parsing that uses `buffer-substring' preserves faces.
+            (let ((ansi-color-apply-face-function
+                   #'ansi-color-apply-text-property-face))
+              (ansi-color-apply-on-region beg (point))))
+          (cond
+           ;; Command produced no output.
+           ((= (point) beg)
+            (if (= exit 0)
+                (magit-cancel-section)
+              (majutsu-jj--insert-failure-output args exit error-text)))
+           ;; Failure path (unless we explicitly wash anyway).
+           ((and (not (eq keep-error 'wash-anyway))
+                 (not (= exit 0)))
+            (goto-char beg)
+            (majutsu-jj--insert-failure-output args exit error-text))
+           ;; Success (or wash anyway).
+           (t
+            (unless (bolp)
+              (insert "\n"))
+            (when (or (= exit 0)
+                      (eq keep-error 'wash-anyway))
+              (let ((stdout-end (copy-marker (point) t)))
+                (unwind-protect
+                    (progn
+                      ;; Structured washers such as
+                      ;; `majutsu-diff-wash-diffs' must only ever see stdout.
+                      (save-restriction
+                        (narrow-to-region beg stdout-end)
+                        (goto-char beg)
+                        (funcall washer args))
+                      (let ((washer-point (point)))
+                        (goto-char stdout-end)
+                        (if (and (not (= exit 0))
+                                 (eq keep-error 'wash-anyway))
+                            ;; Diagnostics are deliberately outside the
+                            ;; washer's narrowed region.  A stderr line that
+                            ;; resembles structured output cannot confuse the
+                            ;; parser or prevent it from advancing.
+                            (majutsu-jj--insert-failure-output
+                             args exit error-text)
+                          (when (or (= washer-point beg)
+                                    (= washer-point (1+ beg)))
+                            (magit-cancel-section)))))
+                  (set-marker stdout-end nil))))))
+          exit)
+      (ignore-errors (delete-file err-file)))))
 
 ;;; _
 (provide 'majutsu-jj)
